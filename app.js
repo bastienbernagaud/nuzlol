@@ -1,0 +1,693 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
+import * as R from './rules.js';
+
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const app = document.getElementById('app');
+const ctx = {
+  user: null,
+  isAdmin: false,
+  champs: null,      // donnees Data Dragon
+  run: null,         // partie affichee
+  lastSummary: null, // resultat de la derniere game saisie
+  editMode: false,
+};
+
+// ===========================================================================
+// Utilitaires
+// ===========================================================================
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+));
+const norm = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function champName(id) { return ctx.champs.byId[id]?.name ?? id; }
+function champImg(id) {
+  const c = ctx.champs.byId[id];
+  return c ? `${ctx.champs.base}/img/champion/${c.image}` : '';
+}
+function champIdFromName(name) { return ctx.champs.byName[norm(name)] ?? null; }
+
+function friendlyError(e) {
+  const msg = e?.message || String(e);
+  if (msg.includes('conflict')) return "La partie a ete modifiee par quelqu'un d'autre entre-temps. La page a ete rechargee, refais ta saisie.";
+  if (msg.includes('no_game')) return 'Aucune game a annuler.';
+  return msg;
+}
+
+async function guarded(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    alert(friendlyError(e));
+    if (ctx.run) await renderRun(ctx.run.id);
+  }
+}
+
+// ===========================================================================
+// Champions (Data Dragon)
+// ===========================================================================
+
+async function loadChampions() {
+  const versions = await (await fetch('https://ddragon.leagueoflegends.com/api/versions.json')).json();
+  const base = `https://ddragon.leagueoflegends.com/cdn/${versions[0]}`;
+  const data = (await (await fetch(`${base}/data/fr_FR/champion.json`)).json()).data;
+  const list = Object.values(data)
+    .map((c) => ({ id: c.id, name: c.name, image: c.image.full }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  ctx.champs = {
+    base,
+    list,
+    ids: list.map((c) => c.id),
+    byId: Object.fromEntries(list.map((c) => [c.id, c])),
+    byName: Object.fromEntries(list.flatMap((c) => [[norm(c.name), c.id], [norm(c.id), c.id]])),
+  };
+  $('#champ-list').innerHTML = list.map((c) => `<option value="${esc(c.name)}">`).join('');
+}
+
+// ===========================================================================
+// Connexion et navigation
+// ===========================================================================
+
+async function setUser(user) {
+  ctx.user = user;
+  ctx.isAdmin = false;
+  if (user) {
+    const { data } = await sb.rpc('is_admin');
+    ctx.isAdmin = !!data;
+  }
+  const box = $('#userbox');
+  box.innerHTML = user
+    ? `<span>${esc(user.email)}${ctx.isAdmin ? ' (admin)' : ''}</span><button class="ghost small" id="logout">Deconnexion</button>`
+    : '';
+  if (user) {
+    $('#logout').onclick = async () => {
+      await sb.auth.signOut();
+      await setUser(null);
+      route();
+    };
+  }
+}
+
+async function route() {
+  if (!ctx.user) return renderLogin();
+  const hash = location.hash || '#/';
+  const m = hash.match(/^#\/run\/([0-9a-f-]+)$/);
+  try {
+    if (hash === '#/new') return renderNew();
+    if (m) return await renderRun(m[1]);
+    ctx.run = null;
+    return await renderList();
+  } catch (e) {
+    app.innerHTML = `<section class="card"><p class="error">${esc(friendlyError(e))}</p><a href="#/">Retour</a></section>`;
+  }
+}
+
+function renderLogin() {
+  app.innerHTML = `
+    <section class="card narrow">
+      <h2>Connexion</h2>
+      <form id="login">
+        <label>Email<input name="email" type="email" required autocomplete="username"></label>
+        <label>Mot de passe<input name="password" type="password" required autocomplete="current-password"></label>
+        <button>Se connecter</button>
+        <p class="error" id="login-err"></p>
+      </form>
+    </section>`;
+  $('#login').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const f = new FormData(ev.target);
+    const { data, error } = await sb.auth.signInWithPassword({ email: f.get('email'), password: f.get('password') });
+    if (error) {
+      const msg = error.message || '';
+      $('#login-err').textContent = msg.includes('Invalid login credentials') ? 'Email ou mot de passe incorrect.'
+        : msg.includes('Email not confirmed') ? "Compte non confirme : dans Supabase, recree-le en cochant 'Auto Confirm User'."
+        : `Erreur de connexion : ${msg}`;
+      return;
+    }
+    await setUser(data.user);
+    route();
+  };
+}
+
+// ===========================================================================
+// Liste des parties
+// ===========================================================================
+
+const PHASES = { draft: 'Tirage', play: 'En cours', over: 'Terminee' };
+
+async function renderList() {
+  const { data, error } = await sb.from('runs').select('id,name,created_at,state').order('created_at', { ascending: false });
+  if (error) throw error;
+  app.innerHTML = `
+    <section class="card">
+      <div class="row between"><h2>Parties</h2><a href="#/new"><button>Nouvelle partie</button></a></div>
+      <div class="run-list">
+        ${data.length ? '' : '<p class="muted">Aucune partie pour le moment.</p>'}
+        ${data.map((r) => `
+          <div class="run-item">
+            <a href="#/run/${r.id}">
+              <span><b>${esc(r.name)}</b>
+                <span class="muted"> - ${r.state.players.map((p) => esc(p.name)).join(', ')}</span></span>
+              <span class="row">
+                <span class="muted">Game ${r.state.gameNumber}</span>
+                <span class="badge ${r.state.phase}">${PHASES[r.state.phase]}</span>
+              </span>
+            </a>
+            ${ctx.isAdmin ? `<button class="danger small" data-del="${r.id}" data-name="${esc(r.name)}">Supprimer</button>` : ''}
+          </div>`).join('')}
+      </div>
+    </section>`;
+
+  $$('[data-del]').forEach((b) => {
+    b.onclick = () => guarded(async () => {
+      if (!confirm(`Supprimer definitivement la partie "${b.dataset.name}" ?`)) return;
+      const { data: del, error: err } = await sb.from('runs').delete().eq('id', b.dataset.del).select('id');
+      if (err) throw err;
+      if (!del.length) throw new Error('Suppression refusee (reservee a l\'admin).');
+      renderList();
+    });
+  });
+}
+
+// ===========================================================================
+// Creation d'une partie
+// ===========================================================================
+
+function renderNew() {
+  app.innerHTML = `
+    <section class="card" style="max-width:560px">
+      <h2>Nouvelle partie</h2>
+      <form id="new-run">
+        <label>Nom de la partie<input name="runName" required maxlength="60" placeholder="NuzLoL #1"></label>
+        <label>Nombre de joueurs
+          <select name="count">${[1, 2, 3, 4, 5].map((n) => `<option ${n === 5 ? 'selected' : ''}>${n}</option>`).join('')}</select>
+        </label>
+        <div id="names"></div>
+        <div class="row">
+          <label>Champions au depart<input name="startCount" type="number" min="1" max="10" value="3" required></label>
+          <label>Choix par tirage<input name="choiceCount" type="number" min="1" max="10" value="3" required></label>
+        </div>
+        <label class="inline"><input type="checkbox" name="dup"> Deux joueurs peuvent avoir le meme champion</label>
+        <div class="row"><button>Creer la partie</button><a href="#/">Annuler</a></div>
+        <p class="error" id="new-err"></p>
+      </form>
+    </section>`;
+
+  const form = $('#new-run');
+  const drawNames = () => {
+    const n = Number(form.count.value);
+    const previous = $$('[name="player"]', form).map((i) => i.value);
+    $('#names').innerHTML = Array.from({ length: n }, (_, i) =>
+      `<label>Joueur ${i + 1}<input name="player" required maxlength="24" value="${esc(previous[i] ?? '')}"></label>`).join('');
+  };
+  form.count.onchange = drawNames;
+  drawNames();
+
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const names = $$('[name="player"]', form).map((i) => i.value.trim());
+    try {
+      const state = R.createRun(
+        { startCount: form.startCount.value, choiceCount: form.choiceCount.value, allowDuplicates: form.dup.checked },
+        names,
+        ctx.champs.ids,
+      );
+      const { data, error } = await sb.from('runs').insert({ name: form.runName.value.trim(), state }).select('id').single();
+      if (error) throw error;
+      location.hash = `#/run/${data.id}`;
+    } catch (e) {
+      $('#new-err').textContent = friendlyError(e);
+    }
+  };
+}
+
+// ===========================================================================
+// Page d'une partie
+// ===========================================================================
+
+async function saveState(newState) {
+  const { data, error } = await sb.from('runs')
+    .update({ state: newState, version: ctx.run.version + 1 })
+    .eq('id', ctx.run.id)
+    .eq('version', ctx.run.version)
+    .select('version');
+  if (error) throw error;
+  if (!data.length) throw new Error('conflict');
+}
+
+async function renderRun(id) {
+  const [{ data: run, error }, { data: games, error: gErr }] = await Promise.all([
+    sb.from('runs').select('*').eq('id', id).single(),
+    sb.from('games').select('id,number,created_at,payload').eq('run_id', id).order('number', { ascending: false }),
+  ]);
+  if (error) throw error;
+  if (gErr) throw gErr;
+  if (ctx.run?.id !== id) { ctx.lastSummary = null; ctx.editMode = false; }
+  ctx.run = run;
+  const s = run.state;
+
+  app.innerHTML = `
+    <div class="row between" style="margin-bottom:12px">
+      <h2>${esc(run.name)} <span class="badge ${s.phase}">${PHASES[s.phase]}</span></h2>
+      <div class="row">
+        ${ctx.isAdmin && s.phase !== 'draft' ? `<button class="ghost" id="toggle-edit">${ctx.editMode ? 'Quitter la correction' : 'Corriger (admin)'}</button>` : ''}
+        <button class="ghost" id="refresh">Actualiser</button>
+      </div>
+    </div>
+    ${statusView(s)}
+    ${s.phase === 'over' ? overView(s) : ''}
+    ${ctx.lastSummary ? summaryView(ctx.lastSummary) : ''}
+    ${s.phase === 'draft' ? draftView(s) : teamsView(s)}
+    ${s.phase === 'play' && !ctx.editMode ? gameFormView(s) : ''}
+    ${historyView(s, games)}`;
+
+  $('#refresh').onclick = () => guarded(() => renderRun(id));
+  if ($('#toggle-edit')) $('#toggle-edit').onclick = () => { ctx.editMode = !ctx.editMode; renderRun(id); };
+  if (s.phase === 'draft') bindDraft(s);
+  if (ctx.editMode) bindEdit(s);
+  if (s.phase === 'play' && !ctx.editMode) bindGameForm(s);
+  if ($('#undo')) bindUndo(games[0]);
+  if (ctx.lastSummary) bindWheels(ctx.lastSummary);
+  if ($('#close-summary')) $('#close-summary').onclick = () => { ctx.lastSummary = null; renderRun(id); };
+}
+
+// ---------------------------------------------------------------------------
+// Vues
+// ---------------------------------------------------------------------------
+
+function statusView(s) {
+  let capture;
+  if (s.phase !== 'play') capture = '-';
+  else if (s.gameNumber + 1 <= R.FREE_CAPTURE_GAMES) capture = `Prochaine victoire (games 1 a ${R.FREE_CAPTURE_GAMES})`;
+  else {
+    const left = R.winsUntilCapture(s);
+    capture = left === 1 ? 'Prochaine victoire' : `Dans ${left} victoires`;
+  }
+  const alive = s.players.reduce((n, p) => n + p.champions.length, 0);
+  const dead = s.players.reduce((n, p) => n + p.graveyard.length, 0);
+  return `
+    <section class="card stats">
+      <div class="stat"><b>${s.gameNumber}</b>Games jouees</div>
+      <div class="stat"><b>${s.wins} / ${s.losses}</b>Victoires / defaites</div>
+      <div class="stat"><b>${s.gameNumber + 1 > R.FREE_CAPTURE_GAMES ? `${s.winsSinceCapture} / ${R.WINS_PER_CAPTURE}` : '-'}</b>Compteur de capture</div>
+      <div class="stat"><b>${capture}</b>Prochaine capture</div>
+      <div class="stat"><b>${alive} / ${dead}</b>Champions vivants / morts</div>
+    </section>`;
+}
+
+function overView(s) {
+  const out = s.players.filter((p) => !p.champions.length).map((p) => esc(p.name)).join(', ');
+  return `<section class="card banner"><h3>Partie terminee apres ${s.gameNumber} games</h3>
+    <p>${out} n'a plus de champion vivant. Tu peux encore annuler la derniere game si c'etait une erreur de saisie.</p></section>`;
+}
+
+function summaryView(sum) {
+  const { number, win, events } = sum;
+  const wheels = events.filter((e) => e.pool);
+  return `
+    <section class="card summary">
+      <div class="row between">
+        <h3>Game ${number} : <span class="${win ? 'win' : 'loss'}">${win ? 'Victoire' : 'Defaite'}</span></h3>
+        <button class="ghost small" id="close-summary">Fermer</button>
+      </div>
+      <ul>${events.filter((e) => !e.pool).map((e) => `<li>${eventText(e)}</li>`).join('') || '<li>Rien a signaler.</li>'}</ul>
+      ${wheels.length ? `<h4>Captures</h4><div class="wheels">${wheels.map((e, i) => wheelView(e, i, sum.angles[i])).join('')}</div>` : ''}
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Roue de capture : le tirage est deja fait (rules.js), la roue le devoile.
+// ---------------------------------------------------------------------------
+
+const WHEEL_COLORS = ['#2a3446', '#3a3222', '#23382e', '#3a2630', '#2c2a40'];
+
+function wheelView(e, i, angle) {
+  const n = e.pool.length;
+  const step = 360 / n;
+  const pt = (deg, r) => {
+    const a = (deg * Math.PI) / 180;
+    return [100 + r * Math.sin(a), 100 - r * Math.cos(a)];
+  };
+  const parts = e.pool.map((id, k) => {
+    const [x0, y0] = pt(k * step, 96);
+    const [x1, y1] = pt((k + 1) * step, 96);
+    const [ix, iy] = pt((k + 0.5) * step, n === 1 ? 0 : 60);
+    const color = WHEEL_COLORS[k % WHEEL_COLORS.length];
+    const slice = n === 1
+      ? `<circle cx="100" cy="100" r="96" fill="${color}"/>`
+      : `<path d="M100 100 L${x0} ${y0} A96 96 0 ${step > 180 ? 1 : 0} 1 ${x1} ${y1} Z" fill="${color}" stroke="#0f1218" stroke-width="2"/>`;
+    return `${slice}<image href="${champImg(id)}" x="${ix - 20}" y="${iy - 20}" width="40" height="40"
+      transform="rotate(${n === 1 ? 0 : (k + 0.5) * step} ${ix} ${iy})"><title>${esc(champName(id))}</title></image>`;
+  }).join('');
+  const done = angle !== undefined;
+  return `
+    <div class="wheel-box">
+      <b>${esc(e.player)}</b>
+      <div class="wheel">
+        <div class="pointer"></div>
+        <svg viewBox="0 0 200 200" id="wheel-${i}" style="${done ? `transform:rotate(${angle}deg);transition:none` : ''}">
+          <circle cx="100" cy="100" r="99" fill="#0f1218" stroke="#c8aa6e" stroke-width="2"/>${parts}
+        </svg>
+      </div>
+      <p class="muted">${n} champion${n > 1 ? 's' : ''} possible${n > 1 ? 's' : ''}</p>
+      <button data-spin="${i}" ${done ? 'hidden' : ''}>Lancer la roue</button>
+      <p class="wheel-result" id="wheel-res-${i}" ${done ? '' : 'hidden'}>${eventText(e)}</p>
+    </div>`;
+}
+
+function bindWheels(sum) {
+  const wheels = sum.events.filter((e) => e.pool);
+  $$('[data-spin]').forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.spin);
+      const e = wheels[i];
+      const step = 360 / e.pool.length;
+      const k = e.pool.indexOf(e.champion);
+      const angle = 360 * 6 - (k + 0.5) * step + (Math.random() - 0.5) * step * 0.7;
+      b.disabled = true;
+      const svg = $(`#wheel-${i}`);
+      svg.addEventListener('transitionend', () => {
+        sum.angles[i] = angle;
+        b.hidden = true;
+        $(`#wheel-res-${i}`).hidden = false;
+        $$(`[data-reveal="${i}"]`).forEach((li) => { li.hidden = false; });
+      }, { once: true });
+      svg.style.transform = `rotate(${angle}deg)`;
+    };
+  });
+}
+
+function eventText(e) {
+  const p = esc(e.player);
+  const c = `<b>${esc(champName(e.champion))}</b>`;
+  switch (e.type) {
+    case 'level_up': return `${p} : ${c} passe niveau ${e.level}`;
+    case 'life_lost': return `${p} : ${c} perd une vie (${e.cause === 'fatigue' ? 'fatigue' : 'defaite'})`;
+    case 'death': return `<span class="loss">${p} : ${c} est mort definitivement</span>`;
+    case 'capture': return `<span class="ok">${p} capture ${c}</span>`;
+    case 'extra_life': return `<span class="ok">${p} recapture ${c}, qui passe a ${e.lives} vies</span>`;
+    case 'no_capture': return `${p} : aucune capture possible`;
+    case 'run_over': return `<span class="loss">Fin de la partie : ${p} n'a plus de champion</span>`;
+    default: return esc(JSON.stringify(e));
+  }
+}
+
+function fatigueBar(f) {
+  return `<div class="fatigue ${f >= R.FATIGUE_MAX - 1 ? 'f4' : ''}" title="Fatigue ${f}/${R.FATIGUE_MAX}">
+    ${Array.from({ length: R.FATIGUE_MAX }, (_, i) => `<span class="${i < f ? 'on' : ''}"></span>`).join('')}
+  </div>`;
+}
+
+function champRow(c, pi, ci) {
+  const img = `<img src="${champImg(c.id)}" alt="" loading="lazy">`;
+  if (ctx.editMode) {
+    return `<div class="champ">${img}<div class="info"><div class="name">${esc(champName(c.id))}</div>
+      <div class="edit-row" data-p="${pi}" data-c="${ci}">
+        Vies <input type="number" min="0" data-f="lives" value="${c.lives}">
+        Niv. <input type="number" min="1" data-f="level" value="${c.level}">
+        Fatigue <input type="number" min="0" max="${R.FATIGUE_MAX - 1}" data-f="fatigue" value="${c.fatigue}">
+        <label class="inline"><input type="checkbox" data-f="remove"> Retirer</label>
+      </div></div></div>`;
+  }
+  const warn = c.fatigue >= R.FATIGUE_MAX - 1 ? '<div class="warn">Perd une vie s\'il rejoue</div>' : '';
+  return `<div class="champ">${img}<div class="info">
+      <div class="name">${esc(champName(c.id))}</div>
+      <div class="meta"><span>Niv. ${c.level}</span>
+        <span class="lives ${c.lives > 1 ? 'extra' : ''}">${c.lives} ${c.lives > 1 ? 'vies' : 'vie'}</span>
+        <span>${c.wins}V / ${c.games - c.wins}D</span></div>
+      ${fatigueBar(c.fatigue)}${warn}
+    </div></div>`;
+}
+
+function teamsView(s) {
+  return `
+    <section class="grid">
+      ${s.players.map((p, pi) => `
+        <div class="card">
+          <h3>${esc(p.name)} <span class="muted">(${p.champions.length})</span></h3>
+          ${p.champions.map((c, ci) => champRow(c, pi, ci)).join('') || '<p class="muted">Plus aucun champion.</p>'}
+          ${ctx.editMode ? `<div class="row" style="margin-top:8px">
+              <input list="champ-list" placeholder="Ajouter un champion" data-add="${pi}">
+            </div>` : ''}
+          ${p.graveyard.length ? `<div class="graveyard"><h4 class="muted">Cimetiere</h4>
+            ${p.graveyard.map((g) => `<div class="champ"><img src="${champImg(g.id)}" alt="" loading="lazy">
+              <div class="info"><div class="name">${esc(champName(g.id))}</div>
+              <div class="meta">Niv. ${g.level} - mort a la game ${g.game}</div></div></div>`).join('')}
+          </div>` : ''}
+        </div>`).join('')}
+    </section>
+    ${ctx.editMode ? `<section class="card"><div class="row">
+        <button id="save-edit">Enregistrer les corrections</button>
+        <span class="muted">Un champion mis a 0 vie part au cimetiere et devient interdit pour tout le monde.</span>
+      </div></section>` : ''}`;
+}
+
+function draftView(s) {
+  return `
+    <section class="card"><p class="muted">Tirage de depart : chaque joueur choisit ${s.settings.choiceCount > 1 ? `1 champion parmi ${s.settings.choiceCount}` : 'son champion'}, ${s.settings.startCount} fois.
+      ${s.settings.allowDuplicates ? 'Doublons autorises.' : 'Pas de doublons entre joueurs.'}</p></section>
+    <section class="grid">
+      ${s.players.map((p, pi) => `
+        <div class="card">
+          <h3>${esc(p.name)}</h3>
+          <div class="mini">${p.champions.map((c) => `<img src="${champImg(c.id)}" title="${esc(champName(c.id))}" alt="">`).join('')}</div>
+          ${p.picksLeft > 0 ? `
+            <p class="muted">Tirage ${s.settings.startCount - p.picksLeft + 1} / ${s.settings.startCount}</p>
+            <div class="offer">${p.offer.map((id) => `
+              <button type="button" data-pick="${pi}" data-id="${esc(id)}"><img src="${champImg(id)}" alt="">${esc(champName(id))}</button>`).join('')}
+            </div>
+            <button class="pick-ok" data-ok="${pi}" disabled>OK</button>` : '<p class="ok">Equipe complete</p>'}
+        </div>`).join('')}
+    </section>`;
+}
+
+function gameFormView(s) {
+  return `
+    <section class="card">
+      <h3>Saisir la game ${s.gameNumber + 1}</h3>
+      <form id="game">
+        <div class="row" style="margin-bottom:12px">
+          <label class="inline"><input type="radio" name="result" value="win" required> Victoire</label>
+          <label class="inline"><input type="radio" name="result" value="loss"> Defaite</label>
+        </div>
+        <div class="grid">
+          ${s.players.map((p, pi) => `
+            <label>${esc(p.name)} a joue
+              <select name="play-${pi}" required>
+                <option value="">Choisir</option>
+                ${p.champions.map((c) => `<option value="${esc(c.id)}">${esc(champName(c.id))} - niv. ${c.level}, ${c.lives} vie(s), fatigue ${c.fatigue}</option>`).join('')}
+              </select>
+            </label>`).join('')}
+        </div>
+        <div id="capture-block" hidden>
+          <h4>Game de capture : equipe adverse</h4>
+          <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
+          <p class="muted">Coche les champions que chaque joueur a tues lui-meme (les assists ne comptent pas).</p>
+          <div id="kills"></div>
+        </div>
+        <div class="row" style="margin-top:12px"><button id="game-submit" disabled>Valider la game</button>
+          <span class="muted" id="game-hint"></span></div>
+        <p class="error" id="game-err"></p>
+      </form>
+    </section>`;
+}
+
+function historyView(s, games) {
+  const canUndo = games.length > 0 && !ctx.editMode;
+  return `
+    <section class="card history">
+      <div class="row between"><h3>Historique</h3>
+        ${canUndo ? `<button class="ghost small" id="undo">Annuler la game ${games[0].number}</button>` : ''}</div>
+      ${games.length ? '' : '<p class="muted">Aucune game jouee.</p>'}
+      ${games.map((g) => {
+        const pl = g.payload;
+        const sum = ctx.lastSummary?.number === g.number ? ctx.lastSummary : null;
+        let w = -1;
+        const li = (e) => {
+          if (!e.pool) return `<li>${eventText(e)}</li>`;
+          w += 1;
+          const hide = sum && sum.angles[w] === undefined;
+          return `<li data-reveal="${w}" ${hide ? 'hidden' : ''}>${eventText(e)}</li>`;
+        };
+        return `<div class="game">
+          <div class="row between">
+            <span><b>Game ${g.number}</b> <span class="${pl.win ? 'win' : 'loss'}">${pl.win ? 'Victoire' : 'Defaite'}</span>
+              ${pl.capture ? '<span class="badge draft">Capture</span>' : ''}</span>
+            <span class="muted">${new Date(g.created_at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</span>
+          </div>
+          <div class="muted">${pl.players.map((p) => `${esc(p.name)} : ${esc(champName(p.championId))}`).join(' - ')}</div>
+          <ul>${pl.events.filter((e) => e.type !== 'level_up').map(li).join('')}</ul>
+        </div>`;
+      }).join('')}
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+function bindDraft(s) {
+  const choice = {};
+  $$('[data-pick]').forEach((b) => {
+    b.onclick = () => {
+      const pi = b.dataset.pick;
+      choice[pi] = b.dataset.id;
+      $$(`[data-pick="${pi}"]`).forEach((o) => o.classList.toggle('selected', o === b));
+      $(`[data-ok="${pi}"]`).disabled = false;
+    };
+  });
+  $$('[data-ok]').forEach((b) => {
+    b.onclick = () => guarded(async () => {
+      b.disabled = true;
+      await saveState(R.pickChampion(s, Number(b.dataset.ok), choice[b.dataset.ok], ctx.champs.ids));
+      await renderRun(ctx.run.id);
+    });
+  });
+}
+
+function bindGameForm(s) {
+  const form = $('#game');
+  const captureOnWin = R.isCaptureOnWin(s);
+  const block = $('#capture-block');
+
+  const enemies = () => {
+    const ids = $$('.enemy', form).map((i) => champIdFromName(i.value)).filter(Boolean);
+    return [...new Set(ids)];
+  };
+  const drawKills = () => {
+    const list = enemies();
+    const checked = new Set($$('#kills input:checked', form).map((i) => `${i.dataset.p}:${i.value}`));
+    $('#kills').innerHTML = list.length ? `
+      <table>
+        <tr><th></th>${list.map((id) => `<th><img src="${champImg(id)}" width="28" height="28" alt="" title="${esc(champName(id))}"></th>`).join('')}</tr>
+        ${s.players.map((p, pi) => `<tr><td>${esc(p.name)}</td>
+          ${list.map((id) => `<td><input type="checkbox" data-p="${pi}" value="${esc(id)}" ${checked.has(`${pi}:${id}`) ? 'checked' : ''}></td>`).join('')}</tr>`).join('')}
+      </table>` : '';
+  };
+  $$('.enemy', form).forEach((i) => { i.onchange = drawKills; });
+  $$('[name="result"]', form).forEach((r) => {
+    r.onchange = () => { block.hidden = !(form.result.value === 'win' && captureOnWin); };
+  });
+
+  const submit = $('#game-submit');
+  const badEnemy = () => $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value));
+  const checkForm = () => {
+    const played = s.players.map((_, pi) => form[`play-${pi}`].value);
+    const capture = form.result.value === 'win' && captureOnWin;
+    let hint = '';
+    if (!form.result.value) hint = 'Indique victoire ou defaite.';
+    else if (played.some((v) => !v)) hint = 'Indique le champion joue par chaque joueur.';
+    else if (new Set(played).size !== played.length) hint = 'Deux joueurs ne peuvent pas jouer le meme champion.';
+    else if (capture && badEnemy()) hint = `Champion inconnu : ${badEnemy().value}`;
+    submit.disabled = !!hint;
+    $('#game-hint').textContent = hint;
+  };
+  form.addEventListener('input', checkForm);
+  form.addEventListener('change', checkForm);
+  checkForm();
+
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    guarded(async () => {
+      const win = form.result.value === 'win';
+      const capture = win && captureOnWin;
+
+      const input = {
+        win,
+        players: s.players.map((_, pi) => ({
+          championId: form[`play-${pi}`].value,
+          kills: capture ? $$(`#kills input[data-p="${pi}"]:checked`, form).map((i) => i.value) : [],
+        })),
+      };
+      const res = R.resolveGame(s, input);
+      const payload = {
+        win,
+        capture: res.capture,
+        enemies: capture ? enemies() : [],
+        players: s.players.map((p, pi) => ({ name: p.name, ...input.players[pi] })),
+        events: res.events,
+      };
+      const { error } = await sb.rpc('record_game', {
+        p_run: ctx.run.id,
+        p_version: ctx.run.version,
+        p_number: res.state.gameNumber,
+        p_new_state: res.state,
+        p_payload: payload,
+      });
+      if (error) throw error;
+      ctx.lastSummary = { number: res.state.gameNumber, win, events: res.events, angles: [] };
+      await renderRun(ctx.run.id);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  };
+}
+
+function bindUndo(lastGame) {
+  $('#undo').onclick = () => guarded(async () => {
+    if (!confirm(`Annuler la game ${lastGame.number} ? L'etat de la partie reviendra a celui d'avant cette game.`)) return;
+    const { error } = await sb.rpc('undo_last_game', { p_run: ctx.run.id, p_version: ctx.run.version });
+    if (error) throw error;
+    ctx.lastSummary = null;
+    await renderRun(ctx.run.id);
+  });
+}
+
+function bindEdit(s) {
+  $('#save-edit').onclick = () => guarded(async () => {
+    const next = structuredClone(s);
+    const removals = [];
+    $$('.edit-row').forEach((row) => {
+      const pi = Number(row.dataset.p);
+      const ci = Number(row.dataset.c);
+      const c = next.players[pi].champions[ci];
+      c.lives = Math.max(0, parseInt($('[data-f="lives"]', row).value, 10) || 0);
+      c.level = Math.max(1, parseInt($('[data-f="level"]', row).value, 10) || 1);
+      c.fatigue = Math.min(R.FATIGUE_MAX - 1, Math.max(0, parseInt($('[data-f="fatigue"]', row).value, 10) || 0));
+      if ($('[data-f="remove"]', row).checked) removals.push(c);
+    });
+    next.players.forEach((p) => { p.champions = p.champions.filter((c) => !removals.includes(c)); });
+
+    for (const input of $$('[data-add]')) {
+      if (!input.value.trim()) continue;
+      const id = champIdFromName(input.value);
+      if (!id) throw new Error(`Champion inconnu : ${input.value}`);
+      const p = next.players[Number(input.dataset.add)];
+      if (p.champions.some((c) => c.id === id)) throw new Error(`${p.name} a deja ${champName(id)}.`);
+      p.champions.push({ id, lives: 1, level: 1, fatigue: 0, games: 0, wins: 0 });
+    }
+
+    R.buryDead(next, next.gameNumber);
+    if (next.phase === 'over' && next.players.every((p) => p.champions.length)) next.phase = 'play';
+    R.checkEnd(next);
+    if (!confirm('Enregistrer les corrections ?')) return;
+    await saveState(next);
+    ctx.editMode = false;
+    await renderRun(ctx.run.id);
+  });
+}
+
+// ===========================================================================
+// Demarrage
+// ===========================================================================
+
+async function init() {
+  app.innerHTML = '<p class="muted">Chargement...</p>';
+  try {
+    await loadChampions();
+  } catch (e) {
+    app.innerHTML = `<p class="error">Impossible de charger la liste des champions (Data Dragon) : ${esc(e.message)}</p>`;
+    return;
+  }
+  const { data } = await sb.auth.getSession();
+  await setUser(data.session?.user ?? null);
+  window.addEventListener('hashchange', route);
+  route();
+}
+
+init();
