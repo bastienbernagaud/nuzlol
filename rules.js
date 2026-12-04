@@ -4,7 +4,10 @@
 
 export const FATIGUE_MAX = 5;          // a 5 de fatigue, le champion perd une vie
 export const FREE_CAPTURE_GAMES = 5;   // games 1 a 5 : chaque victoire donne une capture
-export const WINS_PER_CAPTURE = 5;     // ensuite : une capture toutes les 5 victoires du groupe
+export const CAPTURE_EVERY = 5;        // ensuite : games 10, 15, 20... (capture si victoire)
+// Autres victoires : chance de capture bonus par kill de l'equipe, selon le nombre de joueurs.
+// En centiemes de pourcent : 400 = 4 %.
+const BONUS_PER_KILL = { 1: 400, 2: 300, 3: 200, 4: 100, 5: 50 };
 
 export function randomInt(n) {
   const buf = new Uint32Array(1);
@@ -67,7 +70,6 @@ export function createRun(settings, names, allIds, rng = randomInt) {
     gameNumber: 0,
     wins: 0,
     losses: 0,
-    winsSinceCapture: 0, // compte uniquement les victoires a partir de la game 6
     dead: [],            // champions morts definitivement : plus personne ne peut les avoir
     players: names.map((name) => ({ name, champions: [], graveyard: [], picksLeft: startCount, offer: [] })),
   };
@@ -92,15 +94,30 @@ export function pickChampion(state, playerIndex, championId, allIds, rng = rando
 // Captures
 // ---------------------------------------------------------------------------
 
-export function isCaptureOnWin(state) {
-  const next = state.gameNumber + 1;
-  return next <= FREE_CAPTURE_GAMES || state.winsSinceCapture + 1 >= WINS_PER_CAPTURE;
+export function isCaptureGame(n) {
+  return n <= FREE_CAPTURE_GAMES || n % CAPTURE_EVERY === 0;
 }
 
-// Nombre de victoires encore necessaires (en comptant celle qui declenche la capture).
-export function winsUntilCapture(state) {
-  if (state.gameNumber + 1 <= FREE_CAPTURE_GAMES) return 1;
-  return WINS_PER_CAPTURE - state.winsSinceCapture;
+// La prochaine game est-elle une game de capture (si elle est gagnee) ?
+export function isCaptureOnWin(state) {
+  return isCaptureGame(state.gameNumber + 1);
+}
+
+export function nextCaptureGame(state) {
+  let n = state.gameNumber + 1;
+  while (!isCaptureGame(n)) n += 1;
+  return n;
+}
+
+// Chance de capture bonus, en centiemes de pourcent (1300 = 13 %), plafonnee a 100 %.
+export function bonusPerKill(playerCount) {
+  return BONUS_PER_KILL[Math.min(Math.max(playerCount, 1), 5)];
+}
+export function bonusChance(playerCount, kills) {
+  return Math.min(10000, Math.max(0, kills) * bonusPerKill(playerCount));
+}
+export function formatChance(bp) {
+  return `${String(bp / 100).replace('.', ',')} %`;
 }
 
 // Champions qu'un joueur peut capturer parmi ses kills.
@@ -142,10 +159,13 @@ export function checkEnd(s, events = []) {
 // Resolution d'une game
 // ---------------------------------------------------------------------------
 
-// input = { win: boolean, players: [{ championId, kills: [championId, ...] }] } (meme ordre que state.players)
+// input = { win: boolean, players: [{ championId, killCount }] } (meme ordre que state.players)
+// killCount (nombre de kills du joueur) sert a la chance de capture bonus.
 export function resolveGame(state, input, rng = randomInt) {
   if (state.phase !== 'play') throw new Error("La partie n'est pas en cours.");
-  if (state.pendingCaptures?.length) throw new Error("Lance d'abord les roues de capture de la game precedente.");
+  if (state.awaitingKills || state.pendingCaptures?.length) {
+    throw new Error("Termine d'abord les captures de la game precedente.");
+  }
   if (!input || input.players?.length !== state.players.length) throw new Error('Saisie incomplete.');
 
   const played = input.players.map((p) => p.championId);
@@ -160,11 +180,21 @@ export function resolveGame(state, input, rng = randomInt) {
   const win = !!input.win;
   s.gameNumber += 1;
   const n = s.gameNumber;
-  const capture = win && isCaptureOnWin(state);
+  const scheduled = win && isCaptureOnWin(state);
   if (win) s.wins += 1; else s.losses += 1;
-  if (win && n > FREE_CAPTURE_GAMES) s.winsSinceCapture = capture ? 0 : s.winsSinceCapture + 1;
 
   const events = [];
+
+  // Victoire hors game de capture : tirage de la capture bonus selon les kills de l'equipe.
+  let capture = scheduled;
+  if (win && !scheduled) {
+    const kills = input.players.reduce((t, p) => t + Math.max(0, Math.floor(Number(p.killCount) || 0)), 0);
+    const chance = bonusChance(s.players.length, kills);
+    if (chance > 0) {
+      capture = rng(10000) < chance;
+      events.push({ type: 'bonus_roll', kills, chance, success: capture });
+    }
+  }
 
   // 1. Niveaux, vies et fatigue
   s.players.forEach((p, i) => {
@@ -195,20 +225,38 @@ export function resolveGame(state, input, rng = randomInt) {
   buryDead(s, n, events);
 
   // 3. Captures (meme si le champion joue est mort de fatigue) : rien n'est tire ici.
-  // Chaque joueur qui a droit a une capture recoit une roue en attente, lancee ensuite avec spinCapture.
+  // Etape suivante : saisir l'equipe adverse (setCaptureKills), puis lancer les roues (spinCapture).
   s.pendingCaptures = [];
-  if (capture) {
-    s.players.forEach((p, i) => {
-      const kills = [...new Set(input.players[i].kills || [])];
-      if (capturePool(s, i, kills).length) s.pendingCaptures.push({ player: i, kills });
-      else events.push({ type: 'no_capture', player: p.name });
-    });
-  }
+  s.awaitingKills = capture;
 
   // 4. Fin de partie : un joueur sans champion vivant (apres les captures, donc une fois les roues lancees)
-  if (!s.pendingCaptures.length) checkEnd(s, events);
+  if (!capture) checkEnd(s, events);
 
   return { state: s, events, capture };
+}
+
+function logCaptureEvents(s, events) {
+  s.captureEvents = s.captureEvents || {};
+  s.captureEvents[s.gameNumber] = [...(s.captureEvents[s.gameNumber] || []), ...events];
+}
+
+// Apres une game de capture : kills[i] = champions adverses tues par le joueur i.
+// Prepare une roue par joueur qui a au moins un champion capturable.
+export function setCaptureKills(state, kills) {
+  if (!state.awaitingKills) throw new Error("Pas de capture en attente.");
+  if (kills?.length !== state.players.length) throw new Error('Saisie incomplete.');
+  const s = structuredClone(state);
+  const events = [];
+  s.awaitingKills = false;
+  s.pendingCaptures = [];
+  s.players.forEach((p, i) => {
+    const k = [...new Set(kills[i] || [])];
+    if (capturePool(s, i, k).length) s.pendingCaptures.push({ player: i, kills: k });
+    else events.push({ type: 'no_capture', player: p.name });
+  });
+  if (!s.pendingCaptures.length) checkEnd(s, events);
+  logCaptureEvents(s, events);
+  return { state: s, events };
 }
 
 // Lance la roue de capture d'un joueur. Le tirage se fait sur l'etat actuel :
@@ -243,9 +291,6 @@ export function spinCapture(state, playerIndex, rng = randomInt) {
     return false;
   });
   if (!s.pendingCaptures.length) checkEnd(s, events);
-
-  // Resultats gardes par game pour l'historique.
-  s.captureEvents = s.captureEvents || {};
-  s.captureEvents[s.gameNumber] = [...(s.captureEvents[s.gameNumber] || []), ...events];
+  logCaptureEvents(s, events);
   return { state: s, events };
 }

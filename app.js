@@ -249,7 +249,7 @@ async function renderRun(id) {
   if (ctx.run?.id !== id) { ctx.lastSummary = null; ctx.editMode = false; }
   ctx.run = run;
   const s = run.state;
-  const pending = !!s.pendingCaptures?.length;
+  const pending = !!s.pendingCaptures?.length || !!s.awaitingKills;
 
   app.innerHTML = `
     <div class="row between" style="margin-bottom:12px">
@@ -273,7 +273,8 @@ async function renderRun(id) {
   if (ctx.editMode) bindEdit(s);
   if (s.phase === 'play' && !ctx.editMode && !pending) bindGameForm(s);
   if ($('#undo')) bindUndo(games[0]);
-  if (pending && !ctx.editMode) bindCaptures(s);
+  if (s.awaitingKills && !ctx.editMode) bindCaptureKills(s);
+  if (s.pendingCaptures?.length && !ctx.editMode) bindCaptures(s);
   if ($('#close-summary')) $('#close-summary').onclick = () => { ctx.lastSummary = null; renderRun(id); };
 }
 
@@ -285,17 +286,14 @@ function statusView(s) {
   let capture;
   if (s.phase !== 'play') capture = '-';
   else if (s.gameNumber + 1 <= R.FREE_CAPTURE_GAMES) capture = `Prochaine victoire (games 1 a ${R.FREE_CAPTURE_GAMES})`;
-  else {
-    const left = R.winsUntilCapture(s);
-    capture = left === 1 ? 'Prochaine victoire' : `Dans ${left} victoires`;
-  }
+  else capture = `Game ${R.nextCaptureGame(s)} si victoire`;
   const alive = s.players.reduce((n, p) => n + p.champions.length, 0);
   const dead = s.players.reduce((n, p) => n + p.graveyard.length, 0);
   return `
     <section class="card stats">
       <div class="stat"><b>${s.gameNumber}</b>Games jouees</div>
       <div class="stat"><b>${s.wins} / ${s.losses}</b>Victoires / defaites</div>
-      <div class="stat"><b>${s.gameNumber + 1 > R.FREE_CAPTURE_GAMES ? `${s.winsSinceCapture} / ${R.WINS_PER_CAPTURE}` : '-'}</b>Compteur de capture</div>
+      <div class="stat"><b>${R.formatChance(R.bonusPerKill(s.players.length))}</b>Capture bonus par kill</div>
       <div class="stat"><b>${capture}</b>Prochaine capture</div>
       <div class="stat"><b>${alive} / ${dead}</b>Champions vivants / morts</div>
     </section>`;
@@ -328,6 +326,7 @@ function summaryView(sum) {
 const WHEEL_COLORS = ['#2a3446', '#3a3222', '#23382e', '#3a2630', '#2c2a40'];
 
 function capturesView(s) {
+  if (s.awaitingKills) return captureKillsView(s);
   const pending = s.pendingCaptures || [];
   const done = (s.captureEvents?.[s.gameNumber] || []).filter((e) => e.type !== 'run_over');
   // Une fois toutes les roues lancees, les resultats restent affiches avec le resume de la game.
@@ -340,6 +339,55 @@ function capturesView(s) {
       ${pending.length ? `<div class="wheels">${pending.map((c) =>
         wheelView(R.capturePool(s, c.player, c.kills), c.player, s.players[c.player].name)).join('')}</div>` : ''}
     </section>`;
+}
+
+function captureKillsView(s) {
+  return `
+    <section class="card summary">
+      <h3>Captures de la game ${s.gameNumber} : equipe adverse</h3>
+      <form id="capture-kills">
+        <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
+        <p class="muted">Coche les champions que chaque joueur a tues lui-meme (les assists ne comptent pas).</p>
+        <div id="kills"></div>
+        <div class="row" style="margin-top:12px"><button id="kills-submit">Valider et passer aux roues</button>
+          <span class="muted" id="kills-hint"></span></div>
+      </form>
+    </section>`;
+}
+
+function bindCaptureKills(s) {
+  const form = $('#capture-kills');
+  const enemies = () => [...new Set($$('.enemy', form).map((i) => champIdFromName(i.value)).filter(Boolean))];
+  const badEnemy = () => $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value));
+  const drawKills = () => {
+    const list = enemies();
+    const checked = new Set($$('#kills input:checked', form).map((i) => `${i.dataset.p}:${i.value}`));
+    $('#kills').innerHTML = list.length ? `
+      <table>
+        <tr><th></th>${list.map((id) => `<th><img src="${champImg(id)}" width="28" height="28" alt="" title="${esc(champName(id))}"></th>`).join('')}</tr>
+        ${s.players.map((p, pi) => `<tr><td>${esc(p.name)}</td>
+          ${list.map((id) => `<td><input type="checkbox" data-p="${pi}" value="${esc(id)}" ${checked.has(`${pi}:${id}`) ? 'checked' : ''}></td>`).join('')}</tr>`).join('')}
+      </table>` : '';
+  };
+  const submit = $('#kills-submit');
+  const check = () => {
+    const bad = badEnemy();
+    submit.disabled = !!bad;
+    $('#kills-hint').textContent = bad ? `Champion inconnu : ${bad.value}` : '';
+  };
+  $$('.enemy', form).forEach((i) => { i.onchange = () => { drawKills(); check(); }; });
+  form.addEventListener('input', check);
+
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    guarded(async () => {
+      const kills = s.players.map((_, pi) => $$(`#kills input[data-p="${pi}"]:checked`, form).map((i) => i.value));
+      await saveState(R.setCaptureKills(s, kills).state);
+      await renderRun(ctx.run.id);
+    });
+  };
 }
 
 function wheelView(pool, pi, playerName) {
@@ -419,6 +467,9 @@ function eventText(e) {
     case 'capture': return `<span class="ok">${p} capture ${c}</span>`;
     case 'extra_life': return `<span class="ok">${p} recapture ${c}, qui passe a ${e.lives} vies</span>`;
     case 'no_capture': return `${p} : aucune capture possible`;
+    case 'bonus_roll': return e.success
+      ? `<span class="ok">Capture bonus ! (${e.kills} kills, ${R.formatChance(e.chance)} de chance)</span>`
+      : `Pas de capture bonus (${e.kills} kills, ${R.formatChance(e.chance)} de chance)`;
     case 'run_over': return `<span class="loss">Fin de la partie : ${p} n'a plus de champion</span>`;
     default: return esc(JSON.stringify(e));
   }
@@ -511,12 +562,13 @@ function gameFormView(s) {
               </select>
             </label>`).join('')}
         </div>
-        <div id="capture-block" hidden>
-          <h4>Game de capture : equipe adverse</h4>
-          <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
-          <p class="muted">Coche les champions que chaque joueur a tues lui-meme (les assists ne comptent pas).</p>
-          <div id="kills"></div>
-        </div>
+        ${R.isCaptureOnWin(s)
+          ? `<p class="muted" style="margin-top:12px">Game de capture : en cas de victoire, tu saisiras l'equipe adverse a l'etape suivante.</p>`
+          : `<div id="bonus-block" hidden>
+          <h4>Capture bonus : nombre de kills</h4>
+          <div class="row">${s.players.map((p, pi) => `<label>${esc(p.name)}<input type="number" min="0" max="99" value="0" name="killcount-${pi}"></label>`).join('')}</div>
+          <p class="muted" id="bonus-chance"></p>
+        </div>`}
         <div class="row" style="margin-top:12px"><button id="game-submit" disabled>Valider la game</button>
           <span class="muted" id="game-hint"></span></div>
         <p class="error" id="game-err"></p>
@@ -534,7 +586,7 @@ function historyView(s, games) {
       ${games.map((g) => {
         const pl = g.payload;
         const events = [...pl.events, ...(s.captureEvents?.[g.number] || [])].filter((e) => e.type !== 'level_up');
-        const waiting = g.number === s.gameNumber && s.pendingCaptures?.length;
+        const waiting = g.number === s.gameNumber && (s.awaitingKills || s.pendingCaptures?.length);
         return `<div class="game">
           <div class="row between">
             <span><b>Game ${g.number}</b> <span class="${pl.win ? 'win' : 'loss'}">${pl.win ? 'Victoire' : 'Defaite'}</span>
@@ -543,7 +595,7 @@ function historyView(s, games) {
           </div>
           <div class="muted">${pl.players.map((p) => `${esc(p.name)} : ${esc(champName(p.championId))}`).join(' - ')}</div>
           <ul>${events.map((e) => `<li>${eventText(e)}</li>`).join('')}
-            ${waiting ? '<li class="muted">Roues de capture en attente</li>' : ''}</ul>
+            ${waiting ? '<li class="muted">Captures en attente</li>' : ''}</ul>
         </div>`;
       }).join('')}
     </section>`;
@@ -574,38 +626,30 @@ function bindDraft(s) {
 
 function bindGameForm(s) {
   const form = $('#game');
-  const captureOnWin = R.isCaptureOnWin(s);
-  const block = $('#capture-block');
+  const bonus = $('#bonus-block'); // absent si la prochaine game est une game de capture
+  const killCount = (pi) => {
+    const v = Number(form[`killcount-${pi}`]?.value);
+    return Number.isInteger(v) && v >= 0 ? v : NaN;
+  };
 
-  const enemies = () => {
-    const ids = $$('.enemy', form).map((i) => champIdFromName(i.value)).filter(Boolean);
-    return [...new Set(ids)];
-  };
-  const drawKills = () => {
-    const list = enemies();
-    const checked = new Set($$('#kills input:checked', form).map((i) => `${i.dataset.p}:${i.value}`));
-    $('#kills').innerHTML = list.length ? `
-      <table>
-        <tr><th></th>${list.map((id) => `<th><img src="${champImg(id)}" width="28" height="28" alt="" title="${esc(champName(id))}"></th>`).join('')}</tr>
-        ${s.players.map((p, pi) => `<tr><td>${esc(p.name)}</td>
-          ${list.map((id) => `<td><input type="checkbox" data-p="${pi}" value="${esc(id)}" ${checked.has(`${pi}:${id}`) ? 'checked' : ''}></td>`).join('')}</tr>`).join('')}
-      </table>` : '';
-  };
-  $$('.enemy', form).forEach((i) => { i.onchange = drawKills; });
   $$('[name="result"]', form).forEach((r) => {
-    r.onchange = () => { block.hidden = !(form.result.value === 'win' && captureOnWin); };
+    r.onchange = () => { if (bonus) bonus.hidden = form.result.value !== 'win'; };
   });
 
   const submit = $('#game-submit');
-  const badEnemy = () => $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value));
   const checkForm = () => {
     const played = s.players.map((_, pi) => form[`play-${pi}`].value);
-    const capture = form.result.value === 'win' && captureOnWin;
+    const withBonus = bonus && form.result.value === 'win';
     let hint = '';
+    if (withBonus) {
+      const total = s.players.reduce((t, _, pi) => t + (killCount(pi) || 0), 0);
+      $('#bonus-chance').textContent = `${total} kills : ${R.formatChance(R.bonusChance(s.players.length, total))} de chance de capture`
+        + ` (${R.formatChance(R.bonusPerKill(s.players.length))} par kill a ${s.players.length} joueur${s.players.length > 1 ? 's' : ''}).`;
+    }
     if (!form.result.value) hint = 'Indique victoire ou defaite.';
     else if (played.some((v) => !v)) hint = 'Indique le champion joue par chaque joueur.';
     else if (new Set(played).size !== played.length) hint = 'Deux joueurs ne peuvent pas jouer le meme champion.';
-    else if (capture && badEnemy()) hint = `Champion inconnu : ${badEnemy().value}`;
+    else if (withBonus && s.players.some((_, pi) => Number.isNaN(killCount(pi)))) hint = 'Nombre de kills invalide.';
     submit.disabled = !!hint;
     $('#game-hint').textContent = hint;
   };
@@ -619,20 +663,17 @@ function bindGameForm(s) {
     submit.disabled = true;
     guarded(async () => {
       const win = form.result.value === 'win';
-      const capture = win && captureOnWin;
-
       const input = {
         win,
         players: s.players.map((_, pi) => ({
           championId: form[`play-${pi}`].value,
-          kills: capture ? $$(`#kills input[data-p="${pi}"]:checked`, form).map((i) => i.value) : [],
+          killCount: bonus && win ? killCount(pi) : 0,
         })),
       };
       const res = R.resolveGame(s, input);
       const payload = {
         win,
         capture: res.capture,
-        enemies: capture ? enemies() : [],
         players: s.players.map((p, pi) => ({ name: p.name, ...input.players[pi] })),
         events: res.events,
       };
@@ -687,7 +728,7 @@ function bindEdit(s) {
 
     R.buryDead(next, next.gameNumber);
     if (next.phase === 'over' && next.players.every((p) => p.champions.length)) next.phase = 'play';
-    if (!next.pendingCaptures?.length) R.checkEnd(next);
+    if (!next.pendingCaptures?.length && !next.awaitingKills) R.checkEnd(next);
     if (!confirm('Enregistrer les corrections ?')) return;
     await saveState(next);
     ctx.editMode = false;
