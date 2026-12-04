@@ -145,6 +145,7 @@ export function checkEnd(s, events = []) {
 // input = { win: boolean, players: [{ championId, kills: [championId, ...] }] } (meme ordre que state.players)
 export function resolveGame(state, input, rng = randomInt) {
   if (state.phase !== 'play') throw new Error("La partie n'est pas en cours.");
+  if (state.pendingCaptures?.length) throw new Error("Lance d'abord les roues de capture de la game precedente.");
   if (!input || input.players?.length !== state.players.length) throw new Error('Saisie incomplete.');
 
   const played = input.players.map((p) => p.championId);
@@ -193,28 +194,58 @@ export function resolveGame(state, input, rng = randomInt) {
   // 2. Morts definitives (avant la capture : un champion mort cette game ne peut pas etre capture)
   buryDead(s, n, events);
 
-  // 3. Captures (meme si le champion joue est mort de fatigue)
+  // 3. Captures (meme si le champion joue est mort de fatigue) : rien n'est tire ici.
+  // Chaque joueur qui a droit a une capture recoit une roue en attente, lancee ensuite avec spinCapture.
+  s.pendingCaptures = [];
   if (capture) {
     s.players.forEach((p, i) => {
-      const pool = capturePool(s, i, input.players[i].kills || []);
-      if (!pool.length) {
-        events.push({ type: 'no_capture', player: p.name });
-        return;
-      }
-      const id = pool[rng(pool.length)];
-      const owned = p.champions.find((c) => c.id === id);
-      if (owned) {
-        owned.lives += 1;
-        events.push({ type: 'extra_life', player: p.name, champion: id, lives: owned.lives, pool });
-      } else {
-        p.champions.push(newChampion(id));
-        events.push({ type: 'capture', player: p.name, champion: id, pool });
-      }
+      const kills = [...new Set(input.players[i].kills || [])];
+      if (capturePool(s, i, kills).length) s.pendingCaptures.push({ player: i, kills });
+      else events.push({ type: 'no_capture', player: p.name });
     });
   }
 
-  // 4. Fin de partie : un joueur sans champion vivant (apres les captures)
-  checkEnd(s, events);
+  // 4. Fin de partie : un joueur sans champion vivant (apres les captures, donc une fois les roues lancees)
+  if (!s.pendingCaptures.length) checkEnd(s, events);
 
   return { state: s, events, capture };
+}
+
+// Lance la roue de capture d'un joueur. Le tirage se fait sur l'etat actuel :
+// un champion deja tire par un autre joueur n'est plus dans la roue (sauf si les doublons sont autorises).
+export function spinCapture(state, playerIndex, rng = randomInt) {
+  const entry = (state.pendingCaptures || []).find((c) => c.player === playerIndex);
+  if (!entry) throw new Error('Pas de roue de capture en attente pour ce joueur.');
+  const s = structuredClone(state);
+  const p = s.players[playerIndex];
+  const events = [];
+  const pool = capturePool(s, playerIndex, entry.kills);
+  s.pendingCaptures = s.pendingCaptures.filter((c) => c.player !== playerIndex);
+
+  if (!pool.length) {
+    events.push({ type: 'no_capture', player: p.name });
+  } else {
+    const id = pool[rng(pool.length)];
+    const owned = p.champions.find((c) => c.id === id);
+    if (owned) {
+      owned.lives += 1;
+      events.push({ type: 'extra_life', player: p.name, champion: id, lives: owned.lives, pool });
+    } else {
+      p.champions.push(newChampion(id));
+      events.push({ type: 'capture', player: p.name, champion: id, pool });
+    }
+  }
+
+  // Une roue restante qui n'a plus aucun champion possible : pas de capture pour ce joueur.
+  s.pendingCaptures = s.pendingCaptures.filter((c) => {
+    if (capturePool(s, c.player, c.kills).length) return true;
+    events.push({ type: 'no_capture', player: s.players[c.player].name });
+    return false;
+  });
+  if (!s.pendingCaptures.length) checkEnd(s, events);
+
+  // Resultats gardes par game pour l'historique.
+  s.captureEvents = s.captureEvents || {};
+  s.captureEvents[s.gameNumber] = [...(s.captureEvents[s.gameNumber] || []), ...events];
+  return { state: s, events };
 }

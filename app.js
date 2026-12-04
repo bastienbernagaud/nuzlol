@@ -249,6 +249,7 @@ async function renderRun(id) {
   if (ctx.run?.id !== id) { ctx.lastSummary = null; ctx.editMode = false; }
   ctx.run = run;
   const s = run.state;
+  const pending = !!s.pendingCaptures?.length;
 
   app.innerHTML = `
     <div class="row between" style="margin-bottom:12px">
@@ -261,17 +262,18 @@ async function renderRun(id) {
     ${statusView(s)}
     ${s.phase === 'over' ? overView(s) : ''}
     ${ctx.lastSummary ? summaryView(ctx.lastSummary) : ''}
+    ${s.phase !== 'draft' ? capturesView(s) : ''}
     ${s.phase === 'draft' ? draftView(s) : teamsView(s)}
-    ${s.phase === 'play' && !ctx.editMode ? gameFormView(s) : ''}
+    ${s.phase === 'play' && !ctx.editMode && !pending ? gameFormView(s) : ''}
     ${historyView(s, games)}`;
 
   $('#refresh').onclick = () => guarded(() => renderRun(id));
   if ($('#toggle-edit')) $('#toggle-edit').onclick = () => { ctx.editMode = !ctx.editMode; renderRun(id); };
   if (s.phase === 'draft') bindDraft(s);
   if (ctx.editMode) bindEdit(s);
-  if (s.phase === 'play' && !ctx.editMode) bindGameForm(s);
+  if (s.phase === 'play' && !ctx.editMode && !pending) bindGameForm(s);
   if ($('#undo')) bindUndo(games[0]);
-  if (ctx.lastSummary) bindWheels(ctx.lastSummary);
+  if (pending && !ctx.editMode) bindCaptures(s);
   if ($('#close-summary')) $('#close-summary').onclick = () => { ctx.lastSummary = null; renderRun(id); };
 }
 
@@ -307,32 +309,47 @@ function overView(s) {
 
 function summaryView(sum) {
   const { number, win, events } = sum;
-  const wheels = events.filter((e) => e.pool);
   return `
     <section class="card summary">
       <div class="row between">
         <h3>Game ${number} : <span class="${win ? 'win' : 'loss'}">${win ? 'Victoire' : 'Defaite'}</span></h3>
         <button class="ghost small" id="close-summary">Fermer</button>
       </div>
-      <ul>${events.filter((e) => !e.pool).map((e) => `<li>${eventText(e)}</li>`).join('') || '<li>Rien a signaler.</li>'}</ul>
-      ${wheels.length ? `<h4>Captures</h4><div class="wheels">${wheels.map((e, i) => wheelView(e, i, sum.angles[i])).join('')}</div>` : ''}
+      <ul>${events.map((e) => `<li>${eventText(e)}</li>`).join('') || '<li>Rien a signaler.</li>'}</ul>
     </section>`;
 }
 
 // ---------------------------------------------------------------------------
-// Roue de capture : le tirage est deja fait (rules.js), la roue le devoile.
+// Roues de capture : une roue par joueur, lancees une par une dans l'ordre voulu.
+// Le tirage se fait au clic (rules.js spinCapture), sur l'etat a jour : un champion
+// tire par un joueur disparait des roues des autres.
 // ---------------------------------------------------------------------------
 
 const WHEEL_COLORS = ['#2a3446', '#3a3222', '#23382e', '#3a2630', '#2c2a40'];
 
-function wheelView(e, i, angle) {
-  const n = e.pool.length;
+function capturesView(s) {
+  const pending = s.pendingCaptures || [];
+  const done = (s.captureEvents?.[s.gameNumber] || []).filter((e) => e.type !== 'run_over');
+  // Une fois toutes les roues lancees, les resultats restent affiches avec le resume de la game.
+  if (!pending.length && !(done.length && ctx.lastSummary?.number === s.gameNumber)) return '';
+  return `
+    <section class="card summary">
+      <h3>Captures de la game ${s.gameNumber}</h3>
+      ${pending.length ? `<p class="muted">Lance les roues dans l'ordre que tu veux.${s.settings.allowDuplicates ? '' : ' Un champion tire disparait des roues des autres joueurs.'}</p>` : ''}
+      ${done.length ? `<ul>${done.map((e) => `<li>${eventText(e)}</li>`).join('')}</ul>` : ''}
+      ${pending.length ? `<div class="wheels">${pending.map((c) =>
+        wheelView(R.capturePool(s, c.player, c.kills), c.player, s.players[c.player].name)).join('')}</div>` : ''}
+    </section>`;
+}
+
+function wheelView(pool, pi, playerName) {
+  const n = pool.length;
   const step = 360 / n;
   const pt = (deg, r) => {
     const a = (deg * Math.PI) / 180;
     return [100 + r * Math.sin(a), 100 - r * Math.cos(a)];
   };
-  const parts = e.pool.map((id, k) => {
+  const parts = pool.map((id, k) => {
     const [x0, y0] = pt(k * step, 96);
     const [x1, y1] = pt((k + 1) * step, 96);
     const [ix, iy] = pt((k + 0.5) * step, n === 1 ? 0 : 60);
@@ -343,41 +360,52 @@ function wheelView(e, i, angle) {
     return `${slice}<image href="${champImg(id)}" x="${ix - 20}" y="${iy - 20}" width="40" height="40"
       transform="rotate(${n === 1 ? 0 : (k + 0.5) * step} ${ix} ${iy})"><title>${esc(champName(id))}</title></image>`;
   }).join('');
-  const done = angle !== undefined;
   return `
     <div class="wheel-box">
-      <b>${esc(e.player)}</b>
+      <b>${esc(playerName)}</b>
       <div class="wheel">
         <div class="pointer"></div>
-        <svg viewBox="0 0 200 200" id="wheel-${i}" style="${done ? `transform:rotate(${angle}deg);transition:none` : ''}">
+        <svg viewBox="0 0 200 200" id="wheel-${pi}">
           <circle cx="100" cy="100" r="99" fill="#0f1218" stroke="#c8aa6e" stroke-width="2"/>${parts}
         </svg>
       </div>
       <p class="muted">${n} champion${n > 1 ? 's' : ''} possible${n > 1 ? 's' : ''}</p>
-      <button data-spin="${i}" ${done ? 'hidden' : ''}>Lancer la roue</button>
-      <p class="wheel-result" id="wheel-res-${i}" ${done ? '' : 'hidden'}>${eventText(e)}</p>
+      <button data-spin="${pi}">Lancer la roue</button>
+      <p class="wheel-result" id="wheel-res-${pi}" hidden></p>
     </div>`;
 }
 
-function bindWheels(sum) {
-  const wheels = sum.events.filter((e) => e.pool);
+function bindCaptures(s) {
   $$('[data-spin]').forEach((b) => {
-    b.onclick = () => {
-      const i = Number(b.dataset.spin);
-      const e = wheels[i];
-      const step = 360 / e.pool.length;
-      const k = e.pool.indexOf(e.champion);
-      const angle = 360 * 6 - (k + 0.5) * step + (Math.random() - 0.5) * step * 0.7;
-      b.disabled = true;
-      const svg = $(`#wheel-${i}`);
-      svg.addEventListener('transitionend', () => {
-        sum.angles[i] = angle;
+    b.onclick = () => guarded(async () => {
+      const pi = Number(b.dataset.spin);
+      const entry = s.pendingCaptures.find((c) => c.player === pi);
+      const pool = R.capturePool(s, pi, entry.kills);
+      $$('[data-spin]').forEach((o) => { o.disabled = true; });
+
+      // Tirage puis enregistrement AVANT l'animation : recharger la page ne permet pas de relancer.
+      const res = R.spinCapture(s, pi);
+      await saveState(res.state);
+
+      const won = res.events.find((e) => e.player === s.players[pi].name && (e.type === 'capture' || e.type === 'extra_life'));
+      if (won) {
+        const step = 360 / pool.length;
+        const k = pool.indexOf(won.champion);
+        const angle = 360 * 6 - (k + 0.5) * step + (Math.random() - 0.5) * step * 0.7;
+        const svg = $(`#wheel-${pi}`);
+        await new Promise((resolve) => {
+          svg.addEventListener('transitionend', resolve, { once: true });
+          setTimeout(resolve, 6000); // au cas ou l'animation ne se termine pas (onglet en arriere-plan)
+          svg.style.transform = `rotate(${angle}deg)`;
+        });
         b.hidden = true;
-        $(`#wheel-res-${i}`).hidden = false;
-        $$(`[data-reveal="${i}"]`).forEach((li) => { li.hidden = false; });
-      }, { once: true });
-      svg.style.transform = `rotate(${angle}deg)`;
-    };
+        const out = $(`#wheel-res-${pi}`);
+        out.innerHTML = eventText(won);
+        out.hidden = false;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      await renderRun(ctx.run.id);
+    });
   });
 }
 
@@ -505,14 +533,8 @@ function historyView(s, games) {
       ${games.length ? '' : '<p class="muted">Aucune game jouee.</p>'}
       ${games.map((g) => {
         const pl = g.payload;
-        const sum = ctx.lastSummary?.number === g.number ? ctx.lastSummary : null;
-        let w = -1;
-        const li = (e) => {
-          if (!e.pool) return `<li>${eventText(e)}</li>`;
-          w += 1;
-          const hide = sum && sum.angles[w] === undefined;
-          return `<li data-reveal="${w}" ${hide ? 'hidden' : ''}>${eventText(e)}</li>`;
-        };
+        const events = [...pl.events, ...(s.captureEvents?.[g.number] || [])].filter((e) => e.type !== 'level_up');
+        const waiting = g.number === s.gameNumber && s.pendingCaptures?.length;
         return `<div class="game">
           <div class="row between">
             <span><b>Game ${g.number}</b> <span class="${pl.win ? 'win' : 'loss'}">${pl.win ? 'Victoire' : 'Defaite'}</span>
@@ -520,7 +542,8 @@ function historyView(s, games) {
             <span class="muted">${new Date(g.created_at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</span>
           </div>
           <div class="muted">${pl.players.map((p) => `${esc(p.name)} : ${esc(champName(p.championId))}`).join(' - ')}</div>
-          <ul>${pl.events.filter((e) => e.type !== 'level_up').map(li).join('')}</ul>
+          <ul>${events.map((e) => `<li>${eventText(e)}</li>`).join('')}
+            ${waiting ? '<li class="muted">Roues de capture en attente</li>' : ''}</ul>
         </div>`;
       }).join('')}
     </section>`;
@@ -621,7 +644,7 @@ function bindGameForm(s) {
         p_payload: payload,
       });
       if (error) throw error;
-      ctx.lastSummary = { number: res.state.gameNumber, win, events: res.events, angles: [] };
+      ctx.lastSummary = { number: res.state.gameNumber, win, events: res.events };
       await renderRun(ctx.run.id);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
@@ -664,7 +687,7 @@ function bindEdit(s) {
 
     R.buryDead(next, next.gameNumber);
     if (next.phase === 'over' && next.players.every((p) => p.champions.length)) next.phase = 'play';
-    R.checkEnd(next);
+    if (!next.pendingCaptures?.length) R.checkEnd(next);
     if (!confirm('Enregistrer les corrections ?')) return;
     await saveState(next);
     ctx.editMode = false;

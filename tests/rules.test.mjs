@@ -20,15 +20,42 @@ const b0 = s.players[1].champions[0].id, b1 = s.players[1].champions[1].id;
 // Game 1 : victoire, A tue un champion de B (interdit sans doublons) et un libre
 let r = R.resolveGame(s, { win: true, players: [{ championId: a0, kills: [b1, 'C39'] }, { championId: b0, kills: [] }] }, first);
 assert.equal(r.capture, true);
-assert.equal(r.state.players[0].champions.find((c) => c.id === 'C39')?.lives, 1);
+// Rien n'est tire a la validation : A a une roue en attente, B n'a rien a capturer
+assert.equal(r.state.players[0].champions.some((c) => c.id === 'C39'), false);
+assert.deepEqual(r.state.pendingCaptures.map((c) => c.player), [0]);
 assert.ok(r.events.some((e) => e.type === 'no_capture' && e.player === 'B'));
 assert.equal(r.state.players[0].champions[0].level, 2);
-s = r.state;
+// Pas de nouvelle game tant que les roues ne sont pas lancees
+assert.throws(() => R.resolveGame(r.state, { win: false, players: [{ championId: a0, kills: [] }, { championId: b0, kills: [] }] }));
+let sp = R.spinCapture(r.state, 0, first);
+assert.equal(sp.state.players[0].champions.find((c) => c.id === 'C39')?.lives, 1);
+assert.equal(sp.state.pendingCaptures.length, 0);
+assert.equal(sp.state.captureEvents[1][0].champion, 'C39');
+assert.throws(() => R.spinCapture(sp.state, 0, first)); // deja lancee
+s = sp.state;
 
 // Recapture de son propre champion : +1 vie
 r = R.resolveGame(s, { win: true, players: [{ championId: a1, kills: [a0] }, { championId: b1, kills: [] }] }, first);
-assert.equal(r.state.players[0].champions.find((c) => c.id === a0).lives, 2);
-s = r.state;
+s = R.spinCapture(r.state, 0, first).state;
+assert.equal(s.players[0].champions.find((c) => c.id === a0).lives, 2);
+
+// Roues dans l'ordre voulu : B tire C38 en premier, C38 disparait de la roue de A
+{
+  r = R.resolveGame(s, { win: true, players: [{ championId: a1, kills: ['C38', 'C37'] }, { championId: b1, kills: ['C38'] }] }, first);
+  assert.deepEqual(r.state.pendingCaptures.map((c) => c.player), [0, 1]);
+  const afterB = R.spinCapture(r.state, 1, first).state;
+  assert.ok(afterB.players[1].champions.some((c) => c.id === 'C38'));
+  assert.deepEqual(R.capturePool(afterB, 0, afterB.pendingCaptures[0].kills), ['C37']);
+  const afterA = R.spinCapture(afterB, 0, first).state;
+  assert.ok(afterA.players[0].champions.some((c) => c.id === 'C37'));
+  assert.equal(afterA.pendingCaptures.length, 0);
+
+  // Si la roue de A n'avait que C38 : elle disparait, pas de capture pour A
+  r = R.resolveGame(s, { win: true, players: [{ championId: a1, kills: ['C38'] }, { championId: b1, kills: ['C38'] }] }, first);
+  const only = R.spinCapture(r.state, 1, first);
+  assert.equal(only.state.pendingCaptures.length, 0);
+  assert.ok(only.events.some((e) => e.type === 'no_capture' && e.player === 'A'));
+}
 
 // Defaite : a0 passe de 2 a 1 vie, b0 meurt -> B a encore b1, la partie continue
 r = R.resolveGame(s, { win: false, players: [{ championId: a0, kills: [] }, { championId: b0, kills: [] }] }, first);
