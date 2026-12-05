@@ -341,24 +341,16 @@ function capturesView(s) {
     </section>`;
 }
 
-function captureKillsView(s) {
+// Saisie de l'equipe adverse et de qui a tue qui (utilisee dans le formulaire de la game).
+function enemyBlockView() {
   return `
-    <section class="card summary">
-      <h3>Captures de la game ${s.gameNumber} : equipe adverse</h3>
-      <form id="capture-kills">
-        <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
-        <p class="muted">Coche les champions que chaque joueur a tues lui-meme (les assists ne comptent pas).</p>
-        <div id="kills"></div>
-        <div class="row" style="margin-top:12px"><button id="kills-submit">Valider et passer aux roues</button>
-          <span class="muted" id="kills-hint"></span></div>
-      </form>
-    </section>`;
+    <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
+    <p class="muted">Coche les champions que chaque joueur a tues lui-meme (les assists ne comptent pas).</p>
+    <div id="kills"></div>`;
 }
 
-function bindCaptureKills(s) {
-  const form = $('#capture-kills');
+function bindEnemyBlock(form, s, onChange) {
   const enemies = () => [...new Set($$('.enemy', form).map((i) => champIdFromName(i.value)).filter(Boolean))];
-  const badEnemy = () => $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value));
   const drawKills = () => {
     const list = enemies();
     const checked = new Set($$('#kills input:checked', form).map((i) => `${i.dataset.p}:${i.value}`));
@@ -369,13 +361,36 @@ function bindCaptureKills(s) {
           ${list.map((id) => `<td><input type="checkbox" data-p="${pi}" value="${esc(id)}" ${checked.has(`${pi}:${id}`) ? 'checked' : ''}></td>`).join('')}</tr>`).join('')}
       </table>` : '';
   };
+  $$('.enemy', form).forEach((i) => { i.onchange = () => { drawKills(); onChange?.(); }; });
+  return {
+    enemies,
+    badEnemy: () => $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value)),
+    kills: () => s.players.map((_, pi) => $$(`#kills input[data-p="${pi}"]:checked`, form).map((i) => i.value)),
+  };
+}
+
+// Partie enregistree avec l'ancienne version (equipe adverse saisie apres la game).
+function captureKillsView(s) {
+  return `
+    <section class="card summary">
+      <h3>Captures de la game ${s.gameNumber} : equipe adverse</h3>
+      <form id="capture-kills">
+        ${enemyBlockView()}
+        <div class="row" style="margin-top:12px"><button id="kills-submit">Valider et passer aux roues</button>
+          <span class="muted" id="kills-hint"></span></div>
+      </form>
+    </section>`;
+}
+
+function bindCaptureKills(s) {
+  const form = $('#capture-kills');
   const submit = $('#kills-submit');
   const check = () => {
-    const bad = badEnemy();
+    const bad = block.badEnemy();
     submit.disabled = !!bad;
     $('#kills-hint').textContent = bad ? `Champion inconnu : ${bad.value}` : '';
   };
-  $$('.enemy', form).forEach((i) => { i.onchange = () => { drawKills(); check(); }; });
+  const block = bindEnemyBlock(form, s, check);
   form.addEventListener('input', check);
 
   form.onsubmit = (ev) => {
@@ -383,8 +398,7 @@ function bindCaptureKills(s) {
     if (submit.disabled) return;
     submit.disabled = true;
     guarded(async () => {
-      const kills = s.players.map((_, pi) => $$(`#kills input[data-p="${pi}"]:checked`, form).map((i) => i.value));
-      await saveState(R.setCaptureKills(s, kills).state);
+      await saveState(R.setCaptureKills(s, block.kills()).state);
       await renderRun(ctx.run.id);
     });
   };
@@ -562,13 +576,15 @@ function gameFormView(s) {
               </select>
             </label>`).join('')}
         </div>
-        ${R.isCaptureOnWin(s)
-          ? `<p class="muted" style="margin-top:12px">Game de capture : en cas de victoire, tu saisiras l'equipe adverse a l'etape suivante.</p>`
-          : `<div id="bonus-block" hidden>
+        ${R.isCaptureOnWin(s) ? '' : `<div id="bonus-block" hidden>
           <h4>Capture bonus : nombre de kills</h4>
           <div class="row">${s.players.map((p, pi) => `<label>${esc(p.name)}<input type="number" min="0" max="99" value="0" name="killcount-${pi}"></label>`).join('')}</div>
           <p class="muted" id="bonus-chance"></p>
         </div>`}
+        <div id="capture-block" hidden>
+          <h4>${R.isCaptureOnWin(s) ? 'Game de capture : equipe adverse' : 'Equipe adverse (sert seulement si la capture bonus tombe)'}</h4>
+          ${enemyBlockView()}
+        </div>
         <div class="row" style="margin-top:12px"><button id="game-submit" disabled>Valider la game</button>
           <span class="muted" id="game-hint"></span></div>
         <p class="error" id="game-err"></p>
@@ -632,8 +648,14 @@ function bindGameForm(s) {
     return Number.isInteger(v) && v >= 0 ? v : NaN;
   };
 
+  const captureBlock = $('#capture-block');
+  const enemyBlock = bindEnemyBlock(form, s);
   $$('[name="result"]', form).forEach((r) => {
-    r.onchange = () => { if (bonus) bonus.hidden = form.result.value !== 'win'; };
+    r.onchange = () => {
+      const win = form.result.value === 'win';
+      if (bonus) bonus.hidden = !win;
+      captureBlock.hidden = !win;
+    };
   });
 
   const submit = $('#game-submit');
@@ -650,6 +672,7 @@ function bindGameForm(s) {
     else if (played.some((v) => !v)) hint = 'Indique le champion joue par chaque joueur.';
     else if (new Set(played).size !== played.length) hint = 'Deux joueurs ne peuvent pas jouer le meme champion.';
     else if (withBonus && s.players.some((_, pi) => Number.isNaN(killCount(pi)))) hint = 'Nombre de kills invalide.';
+    else if (form.result.value === 'win' && enemyBlock.badEnemy()) hint = `Champion inconnu : ${enemyBlock.badEnemy().value}`;
     submit.disabled = !!hint;
     $('#game-hint').textContent = hint;
   };
@@ -671,17 +694,21 @@ function bindGameForm(s) {
         })),
       };
       const res = R.resolveGame(s, input);
+      // Game de capture (prevue ou bonus) : on prepare directement les roues avec les kills saisis.
+      const kills = win ? enemyBlock.kills() : [];
+      const newState = res.state.awaitingKills ? R.setCaptureKills(res.state, kills).state : res.state;
       const payload = {
         win,
         capture: res.capture,
-        players: s.players.map((p, pi) => ({ name: p.name, ...input.players[pi] })),
+        enemies: win ? enemyBlock.enemies() : [],
+        players: s.players.map((p, pi) => ({ name: p.name, ...input.players[pi], kills: kills[pi] || [] })),
         events: res.events,
       };
       const { error } = await sb.rpc('record_game', {
         p_run: ctx.run.id,
         p_version: ctx.run.version,
         p_number: res.state.gameNumber,
-        p_new_state: res.state,
+        p_new_state: newState,
         p_payload: payload,
       });
       if (error) throw error;
