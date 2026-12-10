@@ -478,8 +478,11 @@ function eventText(e) {
     case 'level_up': return `${p} : ${c} passe niveau ${e.level}`;
     case 'life_lost': return `${p} : ${c} perd une vie (${e.cause === 'fatigue' ? 'fatigue' : 'defaite'})`;
     case 'death': return `<span class="loss">${p} : ${c} est mort definitivement</span>`;
-    case 'capture': return `<span class="ok">${p} capture ${c}</span>`;
-    case 'extra_life': return `<span class="ok">${p} recapture ${c}, qui passe a ${e.lives} vies</span>`;
+    case 'capture': return `<span class="ok">${p} capture ${c}${e.live ? ' (en direct)' : ''}</span>`;
+    case 'extra_life': return `<span class="ok">${p} recapture ${c}${e.live ? ' (en direct)' : ''}, qui passe a ${e.lives} vies</span>`;
+    case 'live_lost': return e.cause === 'dead'
+      ? `${p} : ${c}, capture en direct, est mort pendant la game`
+      : `<span class="loss">${p} perd ${c}, capture en direct (defaite, pas de chance)</span>`;
     case 'no_capture': return `${p} : aucune capture possible`;
     case 'bonus_roll': return e.success
       ? `<span class="ok">Capture bonus ! (${e.kills} kills, ${R.formatChance(e.chance)} de chance)</span>`
@@ -558,42 +561,103 @@ function draftView(s) {
     </section>`;
 }
 
+// Game a jouer : ecran de depart, puis game en direct (kills notes au fur et a mesure).
 function gameFormView(s) {
+  return s.live ? liveView(s) : startView(s);
+}
+
+function captureInfo(s) {
+  const n = s.players.length;
+  const end = R.isCaptureOnWin(s)
+    ? "Game de capture : en cas de victoire, une roue par joueur avec les champions qu'il a tues."
+    : `Capture bonus en cas de victoire : ${R.formatChance(R.bonusPerKill(n))} par kill de l'equipe (${n} joueur${n > 1 ? 's' : ''}).`;
+  return `${end} Chaque kill note donne aussi ${R.formatChance(R.LIVE_BASE_CHANCE)} de chance de capturer le champion tue,
+    +${R.formatChance(R.LIVE_STEP)} a chaque nouveau kill sur lui.`;
+}
+
+function startView(s) {
   return `
     <section class="card">
-      <h3>Saisir la game ${s.gameNumber + 1}</h3>
+      <h3>Game ${s.gameNumber + 1}</h3>
+      <p class="muted">${captureInfo(s)}</p>
       <form id="game">
-        <div class="row" style="margin-bottom:12px">
-          <label class="inline"><input type="radio" name="result" value="win" required> Victoire</label>
-          <label class="inline"><input type="radio" name="result" value="loss"> Defaite</label>
-        </div>
         <div class="grid">
           ${s.players.map((p, pi) => `
-            <label>${esc(p.name)} a joue
+            <label>${esc(p.name)} joue
               <select name="play-${pi}" required>
                 <option value="">Choisir</option>
                 ${p.champions.map((c) => `<option value="${esc(c.id)}">${esc(champName(c.id))} - niv. ${c.level}, ${c.lives} vie(s), fatigue ${c.fatigue}</option>`).join('')}
               </select>
             </label>`).join('')}
         </div>
-        ${R.isCaptureOnWin(s) ? '' : `<div id="bonus-block" hidden>
-          <h4>Capture bonus : nombre de kills</h4>
-          <div class="row">${s.players.map((p, pi) => `<label>${esc(p.name)}<input type="number" min="0" max="99" value="0" name="killcount-${pi}"></label>`).join('')}</div>
-          <p class="muted" id="bonus-chance"></p>
-        </div>`}
-        <div id="capture-block" hidden>
-          <h4>${R.isCaptureOnWin(s) ? 'Game de capture : equipe adverse' : 'Equipe adverse (sert seulement si la capture bonus tombe)'}</h4>
-          ${enemyBlockView()}
-        </div>
-        <div class="row" style="margin-top:12px"><button id="game-submit" disabled>Valider la game</button>
+        <h4>Equipe adverse</h4>
+        <div class="row">${[0, 1, 2, 3, 4].map((i) => `<input class="enemy" list="champ-list" placeholder="Adversaire ${i + 1}" data-i="${i}">`).join('')}</div>
+        <div class="row" style="margin-top:12px"><button id="game-submit" disabled>Commencer la game</button>
           <span class="muted" id="game-hint"></span></div>
-        <p class="error" id="game-err"></p>
       </form>
     </section>`;
 }
 
+function killLabel(t, s) {
+  if (t.reason === 'captured') return '<small class="ok">Capture !</small>';
+  if (t.reason === 'taken') return '<small class="muted">Deja capture</small>';
+  if (t.reason === 'unavailable') return '<small class="muted">Pas capturable</small>';
+  return `<small>${t.kills ? `${t.kills} kill${t.kills > 1 ? 's' : ''} - ` : ''}${R.formatChance(t.chance)}</small>`;
+}
+
+function killText(s, k) {
+  const who = `${esc(s.players[k.player].name)} tue <b>${esc(champName(k.champion))}</b>`;
+  if (!k.chance) return `${who} : pas capturable`;
+  return k.success
+    ? `<span class="ok">${who} : capture ! (${R.formatChance(k.chance)} de chance)</span>`
+    : `${who} : rate (${R.formatChance(k.chance)} de chance)`;
+}
+
+function liveView(s) {
+  const live = s.live;
+  const last = live.kills[live.kills.length - 1];
+  const total = live.kills.length;
+  const captured = live.kills.filter((k) => k.success);
+  return `
+    <section class="card live">
+      <div class="row between">
+        <h3>Game ${s.gameNumber + 1} en cours</h3>
+        <button class="ghost small" id="cancel-game">Annuler la game</button>
+      </div>
+      <p class="muted">Clique sur le champion adverse a chaque kill : le tirage de capture se fait tout de suite.</p>
+      ${last ? `<p class="kill-flash ${last.success ? 'success' : ''}">${killText(s, last)}</p>` : ''}
+      <div class="grid">
+        ${s.players.map((p, pi) => {
+          const mine = live.kills.filter((k) => k.player === pi).length;
+          return `<div class="live-player">
+            <h4>${esc(p.name)} <span class="muted">(${esc(champName(live.played[pi]))}) - ${mine} kill${mine > 1 ? 's' : ''}</span></h4>
+            <div class="kill-grid">
+              ${live.enemies.map((id) => {
+                const t = R.liveTarget(s, pi, id);
+                return `<button type="button" class="kill-btn ${t.reason ? 'off' : ''}" data-kill="${pi}" data-id="${esc(id)}">
+                  <img src="${champImg(id)}" alt=""><span>${esc(champName(id))}</span>${killLabel(t, s)}</button>`;
+              }).join('')}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+      ${R.isCaptureOnWin(s) ? '' : `<p class="muted">Capture bonus si victoire : ${total} kill${total > 1 ? 's' : ''},
+        ${R.formatChance(R.bonusChance(s.players.length, total))} de chance.</p>`}
+      ${captured.length ? `<p>Captures en direct : ${captured.map((k) => `<b>${esc(champName(k.champion))}</b> (${esc(s.players[k.player].name)})`).join(', ')}.
+        <span class="muted">Gardees si victoire, une chance sur deux si defaite.</span></p>` : ''}
+      ${total ? `<details><summary>Kills notes (${total})</summary>
+        <ul>${live.kills.map((k) => `<li>${killText(s, k)}</li>`).reverse().join('')}</ul>
+        <button class="ghost small" id="undo-kill">Annuler le dernier kill</button>
+      </details>` : ''}
+      <div class="row" style="margin-top:12px">
+        <button id="end-win">Victoire</button>
+        <button class="danger" id="end-loss">Defaite</button>
+      </div>
+    </section>`;
+}
+
 function historyView(s, games) {
-  const canUndo = games.length > 0 && !ctx.editMode;
+  const canUndo = games.length > 0 && !ctx.editMode && !s.live;
   return `
     <section class="card history">
       <div class="row between"><h3>Historique</h3>
@@ -641,38 +705,22 @@ function bindDraft(s) {
 }
 
 function bindGameForm(s) {
+  if (s.live) bindLive(s);
+  else bindStart(s);
+}
+
+function bindStart(s) {
   const form = $('#game');
-  const bonus = $('#bonus-block'); // absent si la prochaine game est une game de capture
-  const killCount = (pi) => {
-    const v = Number(form[`killcount-${pi}`]?.value);
-    return Number.isInteger(v) && v >= 0 ? v : NaN;
-  };
-
-  const captureBlock = $('#capture-block');
-  const enemyBlock = bindEnemyBlock(form, s);
-  $$('[name="result"]', form).forEach((r) => {
-    r.onchange = () => {
-      const win = form.result.value === 'win';
-      if (bonus) bonus.hidden = !win;
-      captureBlock.hidden = !win;
-    };
-  });
-
   const submit = $('#game-submit');
+  const enemyIds = () => [...new Set($$('.enemy', form).map((i) => champIdFromName(i.value)).filter(Boolean))];
   const checkForm = () => {
     const played = s.players.map((_, pi) => form[`play-${pi}`].value);
-    const withBonus = bonus && form.result.value === 'win';
+    const bad = $$('.enemy', form).find((i) => i.value.trim() && !champIdFromName(i.value));
     let hint = '';
-    if (withBonus) {
-      const total = s.players.reduce((t, _, pi) => t + (killCount(pi) || 0), 0);
-      $('#bonus-chance').textContent = `${total} kills : ${R.formatChance(R.bonusChance(s.players.length, total))} de chance de capture`
-        + ` (${R.formatChance(R.bonusPerKill(s.players.length))} par kill a ${s.players.length} joueur${s.players.length > 1 ? 's' : ''}).`;
-    }
-    if (!form.result.value) hint = 'Indique victoire ou defaite.';
-    else if (played.some((v) => !v)) hint = 'Indique le champion joue par chaque joueur.';
+    if (played.some((v) => !v)) hint = 'Indique le champion joue par chaque joueur.';
     else if (new Set(played).size !== played.length) hint = 'Deux joueurs ne peuvent pas jouer le meme champion.';
-    else if (withBonus && s.players.some((_, pi) => Number.isNaN(killCount(pi)))) hint = 'Nombre de kills invalide.';
-    else if (form.result.value === 'win' && enemyBlock.badEnemy()) hint = `Champion inconnu : ${enemyBlock.badEnemy().value}`;
+    else if (bad) hint = `Champion inconnu : ${bad.value}`;
+    else if (!enemyIds().length) hint = "Indique l'equipe adverse.";
     submit.disabled = !!hint;
     $('#game-hint').textContent = hint;
   };
@@ -685,30 +733,49 @@ function bindGameForm(s) {
     if (submit.disabled) return;
     submit.disabled = true;
     guarded(async () => {
-      const win = form.result.value === 'win';
-      const input = {
-        win,
-        players: s.players.map((_, pi) => ({
-          championId: form[`play-${pi}`].value,
-          killCount: bonus && win ? killCount(pi) : 0,
-        })),
-      };
-      const res = R.resolveGame(s, input);
-      // Game de capture (prevue ou bonus) : on prepare directement les roues avec les kills saisis.
-      const kills = win ? enemyBlock.kills() : [];
-      const newState = res.state.awaitingKills ? R.setCaptureKills(res.state, kills).state : res.state;
+      const played = s.players.map((_, pi) => form[`play-${pi}`].value);
+      await saveState(R.startGame(s, played, enemyIds()));
+      await renderRun(ctx.run.id);
+    });
+  };
+}
+
+function bindLive(s) {
+  const lock = () => $$('.live button').forEach((b) => { b.disabled = true; });
+  const update = (next) => guarded(async () => {
+    lock();
+    await saveState(next());
+    await renderRun(ctx.run.id);
+  });
+
+  $$('[data-kill]').forEach((b) => {
+    b.onclick = () => update(() => R.recordKill(s, Number(b.dataset.kill), b.dataset.id).state);
+  });
+  if ($('#undo-kill')) $('#undo-kill').onclick = () => update(() => R.undoKill(s));
+  $('#cancel-game').onclick = () => {
+    if (confirm('Annuler cette game ? Les kills notes et les captures en direct seront perdus.')) update(() => R.cancelGame(s));
+  };
+
+  const end = (win) => {
+    const captured = s.live.kills.filter((k) => k.success).length;
+    const warn = !win && captured ? `\n${captured} capture(s) en direct : chacune a une chance sur deux d'etre gardee.` : '';
+    if (!confirm(`Terminer la game ${s.gameNumber + 1} sur une ${win ? 'victoire' : 'defaite'} ?${warn}`)) return;
+    guarded(async () => {
+      lock();
+      const res = R.endGame(s, win);
       const payload = {
         win,
         capture: res.capture,
-        enemies: win ? enemyBlock.enemies() : [],
-        players: s.players.map((p, pi) => ({ name: p.name, ...input.players[pi], kills: kills[pi] || [] })),
+        enemies: s.live.enemies,
+        players: s.players.map((p, pi) => ({ name: p.name, ...res.input.players[pi] })),
+        kills: s.live.kills,
         events: res.events,
       };
       const { error } = await sb.rpc('record_game', {
         p_run: ctx.run.id,
         p_version: ctx.run.version,
         p_number: res.state.gameNumber,
-        p_new_state: newState,
+        p_new_state: res.state,
         p_payload: payload,
       });
       if (error) throw error;
@@ -717,6 +784,8 @@ function bindGameForm(s) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   };
+  $('#end-win').onclick = () => end(true);
+  $('#end-loss').onclick = () => end(false);
 }
 
 function bindUndo(lastGame) {

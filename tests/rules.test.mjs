@@ -132,4 +132,67 @@ assert.equal(s.phase, 'play');
 // Champion joue par deux joueurs refuse
 assert.throws(() => R.resolveGame(s, { win: true, players: [{ championId: a0 }, { championId: a0 }] }));
 
+// ---------------------------------------------------------------------------
+// Game en direct : captures sur kill
+// ---------------------------------------------------------------------------
+{
+  const never = () => 9999, always = () => 0;
+  const g6 = { ...structuredClone(s), gameNumber: 6 }; // game 7 : ni capture prevue, ni roue
+  assert.throws(() => R.startGame(g6, [a1, b1], []));            // equipe adverse obligatoire
+  assert.throws(() => R.startGame(g6, [a1, a1], ['C30']));       // meme champion
+  let L = R.startGame(g6, [a1, b1], ['C30', 'C31', b1]);
+  assert.throws(() => R.resolveGame(L, { win: true, players: [{ championId: a1 }, { championId: b1 }] }));
+
+  // 2 %, puis 3 %, 4 %... par joueur et par champion
+  assert.equal(R.liveTarget(L, 0, 'C30').chance, 200);
+  L = R.recordKill(L, 0, 'C30', never).state;
+  L = R.recordKill(L, 0, 'C30', never).state;
+  assert.equal(R.liveTarget(L, 0, 'C30').chance, 400);
+  assert.equal(R.liveTarget(L, 1, 'C30').chance, 200); // compteur propre a chaque joueur
+  assert.deepEqual(L.live.kills.map((k) => k.chance), [200, 300]);
+  // Le tirage : sous la chance = capture
+  let k1 = R.recordKill(L, 0, 'C30', () => 399);
+  assert.equal(k1.kill.success, true);
+  assert.equal(R.recordKill(L, 0, 'C30', () => 400).kill.success, false);
+  L = k1.state;
+  // Deja capture par A : plus de chance pour A, ni pour B (pas de doublons)
+  assert.equal(R.liveTarget(L, 0, 'C30').reason, 'captured');
+  assert.equal(R.liveTarget(L, 1, 'C30').reason, 'taken');
+  assert.equal(R.recordKill(L, 1, 'C30', always).kill.success, false);
+  // Champion d'un autre joueur : pas capturable sans doublons
+  assert.equal(R.liveTarget(L, 0, b1).reason, 'unavailable');
+  // Annuler le dernier kill
+  assert.equal(R.undoKill(L).live.kills.length, 2);
+  // Captures illimitees : A peut encore capturer C31
+  L = R.recordKill(L, 0, 'C31', always).state;
+  assert.equal(L.live.kills.filter((k) => k.success).length, 2);
+
+  // Victoire : captures gardees, kills comptes pour la capture bonus (4 kills x 3 % = 12 %, tirage 9999 -> rate)
+  let end = R.endGame(L, true, never);
+  assert.equal(end.state.live, undefined);
+  assert.ok(end.state.players[0].champions.some((c) => c.id === 'C30'));
+  assert.ok(end.state.players[0].champions.some((c) => c.id === 'C31'));
+  assert.ok(end.events.some((e) => e.type === 'bonus_roll' && e.kills === 4 && e.chance === 1200));
+  assert.deepEqual(end.input.players[0].kills, ['C30', 'C31']);
+
+  // Defaite : une chance sur deux pour chaque capture (rng(2) === 0 -> gardee)
+  end = R.endGame(L, false, always);
+  assert.ok(end.state.players[0].champions.some((c) => c.id === 'C30'));
+  end = R.endGame(L, false, () => 1);
+  assert.ok(!end.state.players[0].champions.some((c) => c.id === 'C30'));
+  assert.ok(end.events.some((e) => e.type === 'live_lost' && e.champion === 'C30'));
+
+  // Game de capture prevue (game 10) : les kills notes remplissent directement les roues
+  const g9 = { ...structuredClone(s), gameNumber: 9 };
+  let W = R.startGame(g9, [a1, b1], ['C30', 'C31']);
+  W = R.recordKill(W, 0, 'C30', never).state;
+  W = R.recordKill(W, 1, 'C31', never).state;
+  end = R.endGame(W, true, never);
+  assert.equal(end.state.awaitingKills, false);
+  assert.deepEqual(end.state.pendingCaptures.map((c) => [c.player, c.kills]), [[0, ['C30']], [1, ['C31']]]);
+
+  // Annuler la game en cours
+  assert.equal(R.cancelGame(W).live, undefined);
+}
+
 console.log('OK');

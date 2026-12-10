@@ -159,22 +159,44 @@ export function checkEnd(s, events = []) {
 // Resolution d'une game
 // ---------------------------------------------------------------------------
 
-// input = { win: boolean, players: [{ championId, killCount }] } (meme ordre que state.players)
-// killCount (nombre de kills du joueur) sert a la chance de capture bonus.
-export function resolveGame(state, input, rng = randomInt) {
+// Donne un champion a un joueur : nouveau champion, ou +1 vie s'il l'a deja.
+function giveChampion(p, id, extra = {}) {
+  const owned = p.champions.find((c) => c.id === id);
+  if (owned) {
+    owned.lives += 1;
+    return { type: 'extra_life', player: p.name, champion: id, lives: owned.lives, ...extra };
+  }
+  p.champions.push(newChampion(id));
+  return { type: 'capture', player: p.name, champion: id, ...extra };
+}
+
+function checkReady(state) {
   if (state.phase !== 'play') throw new Error("La partie n'est pas en cours.");
   if (state.awaitingKills || state.pendingCaptures?.length) {
     throw new Error("Termine d'abord les captures de la game precedente.");
   }
-  if (!input || input.players?.length !== state.players.length) throw new Error('Saisie incomplete.');
+}
 
-  const played = input.players.map((p) => p.championId);
+function checkPlayed(state, played) {
+  if (played?.length !== state.players.length) throw new Error('Saisie incomplete.');
   if (new Set(played).size !== played.length) throw new Error('Deux joueurs ne peuvent pas jouer le meme champion.');
   state.players.forEach((p, i) => {
     if (!p.champions.some((c) => c.id === played[i])) {
       throw new Error(`${p.name} ne possede pas ce champion.`);
     }
   });
+}
+
+// input = { win, players: [{ championId, killCount }], liveCaptures: [{ player, champion }] }
+// (players dans le meme ordre que state.players)
+// killCount (nombre de kills du joueur) sert a la chance de capture bonus.
+// liveCaptures : champions captures en direct pendant la game (voir recordKill).
+export function resolveGame(state, input, rng = randomInt) {
+  checkReady(state);
+  if (state.live) throw new Error('Une game est en cours : termine-la avec Victoire ou Defaite.');
+  if (!input) throw new Error('Saisie incomplete.');
+  const played = (input.players || []).map((p) => p.championId);
+  checkPlayed(state, played);
 
   const s = structuredClone(state);
   const win = !!input.win;
@@ -224,7 +246,19 @@ export function resolveGame(state, input, rng = randomInt) {
   // 2. Morts definitives (avant la capture : un champion mort cette game ne peut pas etre capture)
   buryDead(s, n, events);
 
-  // 3. Captures (meme si le champion joue est mort de fatigue) : rien n'est tire ici.
+  // 3a. Captures en direct : gardees en cas de victoire, une chance sur deux en cas de defaite.
+  for (const lc of input.liveCaptures || []) {
+    const p = s.players[lc.player];
+    if (s.dead.includes(lc.champion)) {
+      events.push({ type: 'live_lost', player: p.name, champion: lc.champion, cause: 'dead' });
+    } else if (win || rng(2) === 0) {
+      events.push(giveChampion(p, lc.champion, { live: true }));
+    } else {
+      events.push({ type: 'live_lost', player: p.name, champion: lc.champion, cause: 'defeat' });
+    }
+  }
+
+  // 3b. Captures de fin de game (meme si le champion joue est mort de fatigue) : rien n'est tire ici.
   // Etape suivante : saisir l'equipe adverse (setCaptureKills), puis lancer les roues (spinCapture).
   s.pendingCaptures = [];
   s.awaitingKills = capture;
@@ -273,15 +307,7 @@ export function spinCapture(state, playerIndex, rng = randomInt) {
   if (!pool.length) {
     events.push({ type: 'no_capture', player: p.name });
   } else {
-    const id = pool[rng(pool.length)];
-    const owned = p.champions.find((c) => c.id === id);
-    if (owned) {
-      owned.lives += 1;
-      events.push({ type: 'extra_life', player: p.name, champion: id, lives: owned.lives, pool });
-    } else {
-      p.champions.push(newChampion(id));
-      events.push({ type: 'capture', player: p.name, champion: id, pool });
-    }
+    events.push(giveChampion(p, pool[rng(pool.length)], { pool }));
   }
 
   // Une roue restante qui n'a plus aucun champion possible : pas de capture pour ce joueur.
@@ -293,4 +319,84 @@ export function spinCapture(state, playerIndex, rng = randomInt) {
   if (!s.pendingCaptures.length) checkEnd(s, events);
   logCaptureEvents(s, events);
   return { state: s, events };
+}
+
+// ---------------------------------------------------------------------------
+// Game en direct : on note chaque kill pendant la game.
+// Chaque kill donne une chance de capturer le champion tue : 2 % au premier kill,
+// +1 % a chaque kill suivant du meme joueur sur le meme champion (remis a zero a chaque game).
+// ---------------------------------------------------------------------------
+
+export const LIVE_BASE_CHANCE = 200; // en centiemes de pourcent : 2 %
+export const LIVE_STEP = 100;        // +1 %
+
+export function startGame(state, played, enemies) {
+  checkReady(state);
+  if (state.live) throw new Error('Une game est deja en cours.');
+  checkPlayed(state, played);
+  const foes = [...new Set((enemies || []).filter(Boolean))];
+  if (!foes.length) throw new Error('Indique au moins un champion adverse.');
+  if (foes.length > 5) throw new Error("Il y a 5 champions maximum dans l'equipe adverse.");
+  const s = structuredClone(state);
+  s.live = { played: [...played], enemies: foes, kills: [] };
+  return s;
+}
+
+// Situation d'un champion adverse pour un joueur pendant la game :
+// kills deja faits dessus, chance du prochain kill, ou raison pour laquelle il n'est pas capturable.
+export function liveTarget(state, playerIndex, championId) {
+  const live = state.live;
+  const kills = live.kills.filter((k) => k.player === playerIndex && k.champion === championId).length;
+  const capturedBy = live.kills.filter((k) => k.success && k.champion === championId).map((k) => k.player);
+  let reason = null;
+  if (capturedBy.includes(playerIndex)) reason = 'captured';
+  else if (!capturePool(state, playerIndex, [championId]).length) reason = 'unavailable';
+  else if (!state.settings.allowDuplicates && capturedBy.length) reason = 'taken';
+  const chance = reason ? 0 : Math.min(10000, LIVE_BASE_CHANCE + LIVE_STEP * kills);
+  return { kills, chance, reason };
+}
+
+export function recordKill(state, playerIndex, championId, rng = randomInt) {
+  if (!state.live) throw new Error('Aucune game en cours.');
+  if (!state.players[playerIndex]) throw new Error('Joueur inconnu.');
+  if (!state.live.enemies.includes(championId)) throw new Error("Ce champion n'est pas dans l'equipe adverse.");
+  const { chance } = liveTarget(state, playerIndex, championId);
+  const kill = { player: playerIndex, champion: championId, chance, success: chance > 0 && rng(10000) < chance };
+  const s = structuredClone(state);
+  s.live.kills.push(kill);
+  return { state: s, kill };
+}
+
+export function undoKill(state) {
+  if (!state.live?.kills.length) throw new Error('Aucun kill a annuler.');
+  const s = structuredClone(state);
+  s.live.kills.pop();
+  return s;
+}
+
+export function cancelGame(state) {
+  if (!state.live) throw new Error('Aucune game en cours.');
+  const s = structuredClone(state);
+  delete s.live;
+  return s;
+}
+
+// Fin de la game en direct. Les kills notes donnent le nombre de kills (capture bonus)
+// et qui a tue qui (roues des games de capture).
+export function endGame(state, win, rng = randomInt) {
+  const live = state.live;
+  if (!live) throw new Error('Aucune game en cours.');
+  const input = {
+    win: !!win,
+    players: live.played.map((championId, i) => {
+      const mine = live.kills.filter((k) => k.player === i);
+      return { championId, killCount: mine.length, kills: [...new Set(mine.map((k) => k.champion))] };
+    }),
+    liveCaptures: live.kills.filter((k) => k.success).map((k) => ({ player: k.player, champion: k.champion })),
+  };
+  const base = { ...state };
+  delete base.live;
+  const res = resolveGame(base, input, rng);
+  const s = res.state.awaitingKills ? setCaptureKills(res.state, input.players.map((p) => p.kills)).state : res.state;
+  return { state: s, events: res.events, capture: res.capture, input };
 }

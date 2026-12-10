@@ -163,3 +163,24 @@ button:disabled, button:disabled:hover { background: var(--panel-2); color: var(
   border-left: 11px solid transparent; border-right: 11px solid transparent; border-top: 20px solid var(--gold);
 }
 .wheel-result { font-weight: 600; }
+
+/* Game en direct */
+.live { border-color: var(--green); }
+.live-player { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.live-player h4 { margin-bottom: 8px; }
+.kill-grid { display: flex; gap: 6px; flex-wrap: wrap; }
+.kill-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  width: 78px; padding: 6px 4px; font-size: 12px; font-weight: 600;
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+}
+.kill-btn:hover { border-color: var(--gold); }
+.kill-btn img { width: 44px; height: 44px; border-radius: 6px; }
+.kill-btn span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kill-btn small { font-weight: 400; color: var(--muted); }
+.kill-btn.off { opacity: .6; }
+.kill-flash { padding: 8px 12px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border); }
+.kill-flash.success { border-color: var(--green); font-size: 17px; }
+.live details { margin-top: 10px; }
+.live summary { cursor: pointer; color: var(--muted); }
+.kill-btn small.ok { color: var(--green); font-weight: 600; }
