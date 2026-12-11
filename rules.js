@@ -120,14 +120,31 @@ export function formatChance(bp) {
   return `${String(bp / 100).replace('.', ',')} %`;
 }
 
-// Champions qu'un joueur peut capturer parmi ses kills.
-// Les siens restent possibles (ils gagnent une vie), ceux des potes sont exclus sans doublons.
+// Champions qu'un joueur peut tirer a la roue parmi ses kills.
+// Ceux qu'un pote possede sont retires (sans doublons). Les siens restent (+1 vie), et les morts aussi :
+// le sien revit, celui d'un pote donne un champion au hasard (voir giveChampion).
+// En direct, rien n'est retire : capturer le champion d'un pote donne un champion au hasard.
 export function capturePool(state, playerIndex, kills) {
   return [...new Set(kills)].filter((id) => {
-    if (state.dead.includes(id)) return false;
     if (state.settings.allowDuplicates) return true;
     return !state.players.some((p, i) => i !== playerIndex && p.champions.some((c) => c.id === id));
   });
+}
+
+// Le joueur pi qui capture ce champion recoit-il un champion au hasard a la place ?
+// Renvoie le pote concerne ({ name, dead }) ou null.
+export function swapOwner(s, pi, id) {
+  if (s.players[pi].champions.some((c) => c.id === id)) return null;
+  if (s.players[pi].graveyard.some((g) => g.id === id)) return null;
+  if (!s.settings.allowDuplicates) {
+    const alive = s.players.find((q, qi) => qi !== pi && q.champions.some((c) => c.id === id));
+    if (alive) return { name: alive.name, dead: false };
+  }
+  if (s.dead.includes(id)) {
+    const grave = s.players.find((q) => q.graveyard.some((g) => g.id === id));
+    return { name: grave?.name ?? '', dead: true };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,12 +176,35 @@ export function checkEnd(s, events = []) {
 // Resolution d'une game
 // ---------------------------------------------------------------------------
 
-// Donne un champion a un joueur : nouveau champion, ou +1 vie s'il l'a deja.
-function giveChampion(p, id, extra = {}) {
+// Donne au joueur pi le champion capture :
+// - il l'a deja : +1 vie ;
+// - c'etait le sien et il est mort : il revit (1 vie, son niveau d'avant) ;
+// - il est a un pote (sans doublons) ou mort chez un pote : le joueur recoit a la place
+//   un champion au hasard (allIds), que personne n'a et qui n'est pas mort ;
+// - sinon : nouveau champion.
+function giveChampion(s, pi, id, allIds, rng, extra = {}) {
+  const p = s.players[pi];
   const owned = p.champions.find((c) => c.id === id);
   if (owned) {
     owned.lives += 1;
     return { type: 'extra_life', player: p.name, champion: id, lives: owned.lives, ...extra };
+  }
+  const grave = p.graveyard.findIndex((g) => g.id === id);
+  if (grave >= 0) {
+    const [g] = p.graveyard.splice(grave, 1);
+    p.champions.push({ ...newChampion(id), level: g.level });
+    if (!s.players.some((q) => q.graveyard.some((x) => x.id === id))) s.dead = s.dead.filter((d) => d !== id);
+    return { type: 'revive', player: p.name, champion: id, level: g.level, ...extra };
+  }
+  const from = swapOwner(s, pi, id);
+  if (from) {
+    const choices = (allIds || []).filter((c) => !s.dead.includes(c) && !s.players.some((q, qi) =>
+      (qi === pi || !s.settings.allowDuplicates) && q.champions.some((x) => x.id === c)));
+    const event = { type: 'swap', player: p.name, champion: id, from: from.name, dead: from.dead, ...extra };
+    if (!choices.length) return { ...event, gift: null };
+    const gift = choices[rng(choices.length)];
+    p.champions.push(newChampion(gift));
+    return { ...event, gift };
   }
   p.champions.push(newChampion(id));
   return { type: 'capture', player: p.name, champion: id, ...extra };
@@ -191,7 +231,8 @@ function checkPlayed(state, played) {
 // (players dans le meme ordre que state.players)
 // killCount (nombre de kills du joueur) sert a la chance de capture bonus.
 // liveCaptures : champions captures en direct pendant la game (voir recordKill).
-export function resolveGame(state, input, rng = randomInt) {
+// allIds : tous les champions du jeu (pour le champion au hasard quand on capture le champion mort d'un pote).
+export function resolveGame(state, input, rng = randomInt, allIds = []) {
   checkReady(state);
   if (state.live) throw new Error('Une game est en cours : termine-la avec Victoire ou Defaite.');
   if (!input) throw new Error('Saisie incomplete.');
@@ -243,16 +284,14 @@ export function resolveGame(state, input, rng = randomInt) {
     }
   });
 
-  // 2. Morts definitives (avant la capture : un champion mort cette game ne peut pas etre capture)
+  // 2. Morts definitives (avant les captures : un champion mort peut etre recapture, voir giveChampion)
   buryDead(s, n, events);
 
   // 3a. Captures en direct : gardees en cas de victoire, une chance sur deux en cas de defaite.
   for (const lc of input.liveCaptures || []) {
     const p = s.players[lc.player];
-    if (s.dead.includes(lc.champion)) {
-      events.push({ type: 'live_lost', player: p.name, champion: lc.champion, cause: 'dead' });
-    } else if (win || rng(2) === 0) {
-      events.push(giveChampion(p, lc.champion, { live: true }));
+    if (win || rng(2) === 0) {
+      events.push(giveChampion(s, lc.player, lc.champion, allIds, rng, { live: true }));
     } else {
       events.push({ type: 'live_lost', player: p.name, champion: lc.champion, cause: 'defeat' });
     }
@@ -295,7 +334,7 @@ export function setCaptureKills(state, kills) {
 
 // Lance la roue de capture d'un joueur. Le tirage se fait sur l'etat actuel :
 // un champion deja tire par un autre joueur n'est plus dans la roue (sauf si les doublons sont autorises).
-export function spinCapture(state, playerIndex, rng = randomInt) {
+export function spinCapture(state, playerIndex, allIds, rng = randomInt) {
   const entry = (state.pendingCaptures || []).find((c) => c.player === playerIndex);
   if (!entry) throw new Error('Pas de roue de capture en attente pour ce joueur.');
   const s = structuredClone(state);
@@ -307,7 +346,7 @@ export function spinCapture(state, playerIndex, rng = randomInt) {
   if (!pool.length) {
     events.push({ type: 'no_capture', player: p.name });
   } else {
-    events.push(giveChampion(p, pool[rng(pool.length)], { pool }));
+    events.push(giveChampion(s, playerIndex, pool[rng(pool.length)], allIds, rng, { pool }));
   }
 
   // Une roue restante qui n'a plus aucun champion possible : pas de capture pour ce joueur.
@@ -343,17 +382,21 @@ export function startGame(state, played, enemies) {
 }
 
 // Situation d'un champion adverse pour un joueur pendant la game :
-// kills deja faits dessus, chance du prochain kill, ou raison pour laquelle il n'est pas capturable.
+// kills deja faits dessus, chance du prochain kill, deja capture par lui dans cette game,
+// et swap : le pote a qui il appartient (capture = champion au hasard), ou null.
 export function liveTarget(state, playerIndex, championId) {
   const live = state.live;
   const kills = live.kills.filter((k) => k.player === playerIndex && k.champion === championId).length;
   const capturedBy = live.kills.filter((k) => k.success && k.champion === championId).map((k) => k.player);
-  let reason = null;
-  if (capturedBy.includes(playerIndex)) reason = 'captured';
-  else if (!capturePool(state, playerIndex, [championId]).length) reason = 'unavailable';
-  else if (!state.settings.allowDuplicates && capturedBy.length) reason = 'taken';
+  const reason = capturedBy.includes(playerIndex) ? 'captured' : null;
   const chance = reason ? 0 : Math.min(10000, LIVE_BASE_CHANCE + LIVE_STEP * kills);
-  return { kills, chance, reason };
+  let swap = swapOwner(state, playerIndex, championId);
+  // Capture en direct par un pote dans cette game : il l'aura a la fin, donc champion au hasard aussi.
+  const other = capturedBy.find((pi) => pi !== playerIndex);
+  if (!swap && other !== undefined && !state.settings.allowDuplicates) {
+    swap = { name: state.players[other].name, dead: false };
+  }
+  return { kills, chance, reason, swap };
 }
 
 export function recordKill(state, playerIndex, championId, rng = randomInt) {
@@ -383,7 +426,7 @@ export function cancelGame(state) {
 
 // Fin de la game en direct. Les kills notes donnent le nombre de kills (capture bonus)
 // et qui a tue qui (roues des games de capture).
-export function endGame(state, win, rng = randomInt) {
+export function endGame(state, win, allIds, rng = randomInt) {
   const live = state.live;
   if (!live) throw new Error('Aucune game en cours.');
   const input = {
@@ -396,7 +439,7 @@ export function endGame(state, win, rng = randomInt) {
   };
   const base = { ...state };
   delete base.live;
-  const res = resolveGame(base, input, rng);
+  const res = resolveGame(base, input, rng, allIds);
   const s = res.state.awaitingKills ? setCaptureKills(res.state, input.players.map((p) => p.kills)).state : res.state;
   return { state: s, events: res.events, capture: res.capture, input };
 }

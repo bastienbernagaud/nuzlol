@@ -273,6 +273,7 @@ async function renderRun(id) {
   if (ctx.editMode) bindEdit(s);
   if (s.phase === 'play' && !ctx.editMode && !pending) bindGameForm(s);
   if ($('#undo')) bindUndo(games[0]);
+  if ($('#flip-result')) bindFlip(games[0]);
   if (s.awaitingKills && !ctx.editMode) bindCaptureKills(s);
   if (s.pendingCaptures?.length && !ctx.editMode) bindCaptures(s);
   if ($('#close-summary')) $('#close-summary').onclick = () => { ctx.lastSummary = null; renderRun(id); };
@@ -446,10 +447,10 @@ function bindCaptures(s) {
       $$('[data-spin]').forEach((o) => { o.disabled = true; });
 
       // Tirage puis enregistrement AVANT l'animation : recharger la page ne permet pas de relancer.
-      const res = R.spinCapture(s, pi);
+      const res = R.spinCapture(s, pi, ctx.champs.ids);
       await saveState(res.state);
 
-      const won = res.events.find((e) => e.player === s.players[pi].name && (e.type === 'capture' || e.type === 'extra_life'));
+      const won = res.events.find((e) => e.player === s.players[pi].name && ['capture', 'extra_life', 'revive', 'swap'].includes(e.type));
       if (won) {
         const step = 360 / pool.length;
         const k = pool.indexOf(won.champion);
@@ -471,6 +472,12 @@ function bindCaptures(s) {
   });
 }
 
+// Ou etait le champion capture qui a donne un champion au hasard.
+function swapWhere(e) {
+  // Anciennes games : le champ "dead" n'existait pas, c'etait toujours un champion mort.
+  return e.dead === false ? `deja a ${esc(e.from)}` : `mort chez ${esc(e.from)}`;
+}
+
 function eventText(e) {
   const p = esc(e.player);
   const c = `<b>${esc(champName(e.champion))}</b>`;
@@ -480,6 +487,10 @@ function eventText(e) {
     case 'death': return `<span class="loss">${p} : ${c} est mort definitivement</span>`;
     case 'capture': return `<span class="ok">${p} capture ${c}${e.live ? ' (en direct)' : ''}</span>`;
     case 'extra_life': return `<span class="ok">${p} recapture ${c}${e.live ? ' (en direct)' : ''}, qui passe a ${e.lives} vies</span>`;
+    case 'revive': return `<span class="ok">${p} recapture ${c}${e.live ? ' (en direct)' : ''} : il revit (niv. ${e.level}, 1 vie)</span>`;
+    case 'swap': return e.gift
+      ? `<span class="ok">${p} capture ${c}${e.live ? ' (en direct)' : ''}, ${swapWhere(e)} : recoit <b>${esc(champName(e.gift))}</b> au hasard</span>`
+      : `${p} capture ${c}, ${swapWhere(e)}, mais aucun champion n'est disponible au hasard`;
     case 'live_lost': return e.cause === 'dead'
       ? `${p} : ${c}, capture en direct, est mort pendant la game`
       : `<span class="loss">${p} perd ${c}, capture en direct (defaite, pas de chance)</span>`;
@@ -598,11 +609,15 @@ function startView(s) {
     </section>`;
 }
 
-function killLabel(t, s) {
+function killLabel(t, s, pi, id) {
   if (t.reason === 'captured') return '<small class="ok">Capture !</small>';
-  if (t.reason === 'taken') return '<small class="muted">Deja capture</small>';
-  if (t.reason === 'unavailable') return '<small class="muted">Pas capturable</small>';
-  return `<small>${t.kills ? `${t.kills} kill${t.kills > 1 ? 's' : ''} - ` : ''}${R.formatChance(t.chance)}</small>`;
+  // Champion a un pote ou mort chez un pote : champion au hasard. Le sien mort : il revit.
+  let note = '';
+  if (t.swap) note = `<small class="muted">${t.swap.dead ? 'Mort' : `A ${esc(t.swap.name)}`} : au hasard</small>`;
+  else if (s.players[pi].graveyard.some((g) => g.id === id) && !s.players[pi].champions.some((c) => c.id === id)) {
+    note = '<small class="muted">Mort : revit</small>';
+  }
+  return `<small>${t.kills ? `${t.kills} kill${t.kills > 1 ? 's' : ''} - ` : ''}${R.formatChance(t.chance)}</small>${note}`;
 }
 
 function killText(s, k) {
@@ -635,7 +650,7 @@ function liveView(s) {
               ${live.enemies.map((id) => {
                 const t = R.liveTarget(s, pi, id);
                 return `<button type="button" class="kill-btn ${t.reason ? 'off' : ''}" data-kill="${pi}" data-id="${esc(id)}">
-                  <img src="${champImg(id)}" alt=""><span>${esc(champName(id))}</span>${killLabel(t, s)}</button>`;
+                  <img src="${champImg(id)}" alt=""><span>${esc(champName(id))}</span>${killLabel(t, s, pi, id)}</button>`;
               }).join('')}
             </div>
           </div>`;
@@ -661,7 +676,9 @@ function historyView(s, games) {
   return `
     <section class="card history">
       <div class="row between"><h3>Historique</h3>
-        ${canUndo ? `<button class="ghost small" id="undo">Annuler la game ${games[0].number}</button>` : ''}</div>
+        ${canUndo ? `<button class="ghost small" id="undo">Annuler la game ${games[0].number}</button>` : ''}
+        ${ctx.editMode && games.length && !s.live ? `<button class="small" id="flip-result">Game ${games[0].number} :
+          passer en ${games[0].payload.win ? 'defaite' : 'victoire'}</button>` : ''}</div>
       ${games.length ? '' : '<p class="muted">Aucune game jouee.</p>'}
       ${games.map((g) => {
         const pl = g.payload;
@@ -762,30 +779,57 @@ function bindLive(s) {
     if (!confirm(`Terminer la game ${s.gameNumber + 1} sur une ${win ? 'victoire' : 'defaite'} ?${warn}`)) return;
     guarded(async () => {
       lock();
-      const res = R.endGame(s, win);
-      const payload = {
-        win,
-        capture: res.capture,
-        enemies: s.live.enemies,
-        players: s.players.map((p, pi) => ({ name: p.name, ...res.input.players[pi] })),
-        kills: s.live.kills,
-        events: res.events,
-      };
-      const { error } = await sb.rpc('record_game', {
-        p_run: ctx.run.id,
-        p_version: ctx.run.version,
-        p_number: res.state.gameNumber,
-        p_new_state: res.state,
-        p_payload: payload,
-      });
-      if (error) throw error;
-      ctx.lastSummary = { number: res.state.gameNumber, win, events: res.events };
-      await renderRun(ctx.run.id);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      await finishGame(s, win, ctx.run.version);
     });
   };
   $('#end-win').onclick = () => end(true);
   $('#end-loss').onclick = () => end(false);
+}
+
+// Termine la game en direct de l'etat s et l'enregistre (version = version actuelle de la partie).
+async function finishGame(s, win, version) {
+  const res = R.endGame(s, win, ctx.champs.ids);
+  const payload = {
+    win,
+    capture: res.capture,
+    enemies: s.live.enemies,
+    players: s.players.map((p, pi) => ({ name: p.name, ...res.input.players[pi] })),
+    kills: s.live.kills,
+    events: res.events,
+  };
+  const { error } = await sb.rpc('record_game', {
+    p_run: ctx.run.id,
+    p_version: version,
+    p_number: res.state.gameNumber,
+    p_new_state: res.state,
+    p_payload: payload,
+  });
+  if (error) throw error;
+  ctx.lastSummary = { number: res.state.gameNumber, win, events: res.events };
+  await renderRun(ctx.run.id);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+// Admin : la derniere game a ete terminee avec le mauvais resultat. On revient a l'etat d'avant
+// la fin de game (kills notes compris, sans refaire leurs tirages) et on la termine avec l'autre resultat.
+function bindFlip(lastGame) {
+  $('#flip-result').onclick = () => guarded(async () => {
+    const was = lastGame.payload.win;
+    const { data, error } = await sb.from('games').select('state_before').eq('id', lastGame.id).single();
+    if (error) throw error;
+    const before = data.state_before;
+    if (!before.live) {
+      throw new Error("Cette game a ete saisie avant la saisie des kills en direct : utilise \"Annuler la game\" puis ressaisis-la.");
+    }
+    if (!confirm(`Passer la game ${lastGame.number} de ${was ? 'victoire' : 'defaite'} a ${was ? 'defaite' : 'victoire'} ?\n`
+      + 'Les kills notes sont gardes. Les captures de fin de game (roues, capture bonus, une chance sur deux '
+      + 'en cas de defaite) sont refaites, et ce qui a ete tire a la fin de cette game est annule.')) return;
+    R.endGame(before, !was, ctx.champs.ids); // verifie avant de toucher a la partie
+    const { error: undoErr } = await sb.rpc('undo_last_game', { p_run: ctx.run.id, p_version: ctx.run.version });
+    if (undoErr) throw undoErr;
+    ctx.editMode = false;
+    await finishGame(before, !was, ctx.run.version + 1);
+  });
 }
 
 function bindUndo(lastGame) {
